@@ -28,11 +28,11 @@ public enum ToolSummary {
             return nil
         }
         switch tool {
-        case "bash", "shell", "exec_command", "local_shell", "run_terminal_cmd", "shell_command":
+        case "bash", "shell", "exec_command", "local_shell", "run_terminal_cmd", "shell_command", "run_command":
             if let parts = input["command"]?.array {
                 return parts.compactMap(\.string).joined(separator: " ")
             }
-            return s("command", "cmd")
+            return s("command", "cmd", "CommandLine")
         case "apply_patch":
             let patch = s("input", "patch") ?? input.string ?? ""
             for line in patch.split(separator: "\n") {
@@ -41,20 +41,29 @@ public enum ToolSummary {
                 }
             }
             return nil
-        case "read", "write", "edit", "multiedit", "notebookedit", "view", "create", "str_replace", "delete_file":
-            return s("file_path", "filePath", "path", "target_file", "notebook_path").map(shortPath)
-        case "grep", "glob", "search", "codebase_search", "grep_search", "find":
-            return s("pattern", "query", "glob")
-        case "webfetch", "fetch":
-            return s("url")
-        case "websearch", "web_search":
-            return s("query")
-        case "task", "agent":
-            return s("description", "prompt")
+        case "read", "write", "edit", "multiedit", "notebookedit", "view", "create", "str_replace", "delete_file",
+             "read_file", "view_file", "write_file", "write_to_file", "edit_file", "replace_file_content",
+             "multi_replace_file_content":
+            return s("file_path", "filePath", "path", "Path", "AbsolutePath", "TargetFile", "target_file", "notebook_path").map(shortPath)
+        case "list_dir", "list_directory":
+            return s("DirectoryPath", "path", "Path").map(shortPath)
+        case "grep", "glob", "search", "codebase_search", "grep_search", "find", "find_by_name":
+            return s("pattern", "Pattern", "query", "Query", "glob")
+        case "webfetch", "fetch", "read_url_content":
+            return s("url", "Url")
+        case "websearch", "web_search", "search_web":
+            return s("query", "Query")
+        case "task", "agent", "invoke_subagent":
+            if let first = input["Subagents"]?.array?.first {
+                if let role = first["Role"]?.string, !role.isEmpty { return role }
+                if let prompt = first["Prompt"]?.string, !prompt.isEmpty { return prompt }
+            }
+            return s("description", "prompt", "Role", "Prompt")
         case "todowrite":
             return "update todos"
         default:
-            return s("command", "cmd", "file_path", "path", "url", "query", "pattern", "description")
+            return s("command", "cmd", "CommandLine", "file_path", "path", "Path", "TargetFile", "AbsolutePath",
+                     "url", "Url", "query", "Query", "pattern", "Pattern", "description", "Description")
         }
     }
 

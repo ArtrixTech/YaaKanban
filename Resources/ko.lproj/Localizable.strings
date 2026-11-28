@@ -546,3 +546,24 @@
 "Unregistered" = "미등록";
 "Use `{session_id}` as a placeholder; it is shell-quoted automatically when resuming." = "`{session_id}`를 자리 표시자로 사용하세요. 재개 시 자동으로 셸 이스케이프됩니다.";
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanban 범용 JSON 및 CLI 플래그(`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`).";
+
+/* Antigravity & new-agent reminders */
+"Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect." = "Antigravity에는 별도의 권한 요청 훅이 없어 도구 승인은 Antigravity에서 처리됩니다(질문은 입력 필요로 표시됩니다). 훅이 적용되려면 새 대화를 시작하거나 Antigravity를 재시작하세요.";
+"YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "Antigravity(~/.gemini/config/hooks.json)에서 YaaKanban 훅이 비활성화되어 있습니다.";
+"Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "Antigravity의 Customizations → Hooks에서 다시 활성화하거나 \"enabled\": true로 설정한 뒤 여기로 돌아오세요.";
+"Install Hook" = "훅 설치";
+"New agent detected — %@" = "새 에이전트 감지됨 — %@";
+"%@ was found on this Mac. Install its YaaKanban hook to track sessions?" = "이 Mac에서 %@이(가) 발견되었습니다. 세션을 추적하려면 YaaKanban 훅을 설치할까요?";
+"%lld new agents detected" = "새 에이전트 %lld개 감지됨";
+"%@ were found on this Mac. Update hooks in Settings to track their sessions?" = "이 Mac에서 %@이(가) 발견되었습니다. 설정에서 훅을 업데이트하여 세션을 추적할까요?";
+"Open this conversation in Antigravity?" = "이 대화를 Antigravity에서 열까요?";
+"Open in Antigravity" = "Antigravity에서 열기";
+"New agent detected: %@" = "새 에이전트 감지됨: %@";
+"Dismiss" = "닫기";
+"New agent: %@" = "새 에이전트: %@";
+"%lld new agents found" = "새 에이전트 %lld개 발견";
+"Update…" = "업데이트…";
+"New agent detected: %@. Update hooks to track sessions?" = "새 에이전트가 감지되었습니다: %@. 세션을 추적하도록 훅을 업데이트할까요?";
+"Install All" = "모두 설치";
+"Remind when a new agent is detected" = "새 에이전트 감지 시 알림";
+"Notifies you to install hooks when a supported agent is newly found on this Mac." = "이 Mac에서 지원되는 에이전트가 새로 발견되면 훅 설치를 알려줍니다.";

@@ -52,6 +52,23 @@ final class Preferences {
     var accessibilityDeclined: Bool { didSet { d.set(accessibilityDeclined, forKey: "accessibilityDeclined") } }
     /// The setup guide was finished or closed; it no longer opens by itself.
     var setupDone: Bool { didSet { d.set(setupDone, forKey: "setupDone") } }
+    /// Remind when a supported agent is newly detected on this Mac without YaaKanban hooks installed.
+    var remindNewAgents: Bool { didSet { d.set(remindNewAgents, forKey: "remindNewAgents") } }
+    /// Built-in agent raw values already accounted for (installed, dismissed, or seen in setup).
+    /// `nil` before this build's first check after setup.
+    var knownDetectedAgents: Set<String>? {
+        didSet {
+            if let knownDetectedAgents {
+                d.set(Array(knownDetectedAgents).sorted(), forKey: "knownDetectedAgents")
+            } else {
+                d.removeObject(forKey: "knownDetectedAgents")
+            }
+        }
+    }
+    /// Newly detected agent raw values already announced via a macOS notification, so restarts don't re-notify.
+    var notifiedNewAgents: Set<String> {
+        didSet { d.set(Array(notifiedNewAgents).sorted(), forKey: "notifiedNewAgents") }
+    }
     /// The overview's first day of the week, as `Calendar.firstWeekday` (1 Sunday, 2 Monday, 7 Saturday).
     var firstWeekday: Int { didSet { d.set(firstWeekday, forKey: "firstWeekday") } }
     /// Lets the pi extension name unnamed sessions with the session's model. Kept as a file the
@@ -75,7 +92,7 @@ final class Preferences {
             "staleTintEnabled": true, "staleAfterMinutes": Attention.staleAfter / 60,
             "showPanel": true, "suppressWhenWaveFrontmost": true, "waveTabJump": true,
             "showRecentStats": true, "claudeBackgroundAgents": true,
-            "autoReviewOnFocus": true, "firstWeekday": 2,
+            "autoReviewOnFocus": true, "firstWeekday": 2, "remindNewAgents": true,
         ])
         stuckMinutes = d.double(forKey: "stuckMinutes")
         approvalTimeout = d.double(forKey: "approvalTimeout")
@@ -104,6 +121,9 @@ final class Preferences {
         waveTabSwitching = d.bool(forKey: "waveTabJump")
         accessibilityDeclined = d.bool(forKey: "accessibilityDeclined")
         setupDone = d.bool(forKey: "setupDone")
+        remindNewAgents = d.bool(forKey: "remindNewAgents")
+        knownDetectedAgents = d.stringArray(forKey: "knownDetectedAgents").map(Set.init)
+        notifiedNewAgents = Set(d.stringArray(forKey: "notifiedNewAgents") ?? [])
         firstWeekday = Self.weekStarts.contains(d.integer(forKey: "firstWeekday")) ? d.integer(forKey: "firstWeekday") : 2
         piAutoTitle = !FileManager.default.fileExists(atPath: Paths().piAutoTitleOff.path)
     }

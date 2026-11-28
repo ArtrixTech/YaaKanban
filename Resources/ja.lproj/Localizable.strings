@@ -546,3 +546,24 @@
 "Unregistered" = "未登録";
 "Use `{session_id}` as a placeholder; it is shell-quoted automatically when resuming." = "`{session_id}` をプレースホルダーとして使用します。再開時に自動でシェルエスケープされます。";
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanban 汎用 JSON と CLI フラグ形式（`prompt`、`tool_start`、`tool_end`、`permission`、`turn_end`）。";
+
+/* Antigravity & new-agent reminders */
+"Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect." = "Antigravity には独立した権限リクエストフックがないため、ツール承認は Antigravity 側で行います（質問は入力待ちとして表示されます）。フックを有効にするには新しい会話を始めるか Antigravity を再起動してください。";
+"YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "YaaKanban のフックが Antigravity（~/.gemini/config/hooks.json）で無効になっています。";
+"Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "Antigravity の Customizations → Hooks で再度有効にするか、\"enabled\": true に設定してからここへ戻ってください。";
+"Install Hook" = "フックをインストール";
+"New agent detected — %@" = "新しいエージェントを検出 — %@";
+"%@ was found on this Mac. Install its YaaKanban hook to track sessions?" = "この Mac で %@ が見つかりました。セッションを追跡するために YaaKanban フックをインストールしますか？";
+"%lld new agents detected" = "%lld 個の新しいエージェントを検出";
+"%@ were found on this Mac. Update hooks in Settings to track their sessions?" = "この Mac で %@ が見つかりました。設定でフックを更新してセッションを追跡しますか？";
+"Open this conversation in Antigravity?" = "この会話を Antigravity で開きますか？";
+"Open in Antigravity" = "Antigravity で開く";
+"New agent detected: %@" = "新しいエージェントを検出：%@";
+"Dismiss" = "閉じる";
+"New agent: %@" = "新規エージェント：%@";
+"%lld new agents found" = "%lld 個の新規エージェントを検出";
+"Update…" = "更新…";
+"New agent detected: %@. Update hooks to track sessions?" = "新しいエージェントを検出しました：%@。セッション追跡のためフックを更新しますか？";
+"Install All" = "すべてインストール";
+"Remind when a new agent is detected" = "新しいエージェント検出時に通知";
+"Notifies you to install hooks when a supported agent is newly found on this Mac." = "対応するエージェントがこの Mac で新たに見つかったときに、フックのインストールを案内します。";

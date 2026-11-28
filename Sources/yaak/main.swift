@@ -207,7 +207,17 @@ func runHook(agent: AgentKind, event: String) -> Never {
     if !UnixSocket.send(Wire.encode(req), to: paths.socket.path, deadline: sendBy).sent {
         try? Wire.spool(req, paths: paths)
     }
+    if let out = hookOutput(agent, event: event) { print(out) }
     exit(0)
+}
+
+/// Required JSON stdout for agents whose hook runner parses every hook's reply.
+func hookOutput(_ agent: AgentKind, event: String) -> String? {
+    guard agent == .antigravity else { return nil }
+    switch event {
+    case "PreToolUse", "Stop": return #"{"decision":"allow"}"#
+    default: return "{}"
+    }
 }
 
 func decisionOutput(_ agent: AgentKind, _ d: PermissionDecision, customFormat: CustomAgentProtocol = .generic) -> String {

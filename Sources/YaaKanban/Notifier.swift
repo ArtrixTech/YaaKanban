@@ -6,8 +6,12 @@ import YaaCore
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     enum Action { case open, allow, deny }
+    enum NewAgentAction { case install([AgentKind]), openSettings }
     /// (session key, permission request id if any, action)
     var onAction: ((String, String?, Action) -> Void)?
+    var onNewAgentAction: ((NewAgentAction) -> Void)?
+
+    private static let newAgentNotificationId = "new-agents-detected"
 
     private var center: UNUserNotificationCenter? {
         // UNUserNotificationCenter crashes outside an app bundle (e.g. `swift run`).
@@ -20,9 +24,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.delegate = self
         let allow = UNNotificationAction(identifier: "allow", title: String(localized: "Allow once"))
         let deny = UNNotificationAction(identifier: "deny", title: String(localized: "Deny"), options: [.destructive])
+        let installHook = UNNotificationAction(identifier: "install_hooks", title: String(localized: "Install Hook"))
+        let installAll = UNNotificationAction(identifier: "install_hooks", title: String(localized: "Install All"))
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "permission", actions: [allow, deny], intentIdentifiers: []),
             UNNotificationCategory(identifier: "session", actions: [], intentIdentifiers: []),
+            UNNotificationCategory(identifier: "new_agent", actions: [installHook], intentIdentifiers: []),
+            UNNotificationCategory(identifier: "new_agents", actions: [installAll], intentIdentifiers: []),
         ])
     }
 
@@ -83,9 +91,42 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// Notifies the user once when supported agent(s) are newly found on this Mac without hooks.
+    func postNewAgents(_ agents: [AgentKind]) {
+        guard let center, !agents.isEmpty else { return }
+        let c = UNMutableNotificationContent()
+        if agents.count == 1, let a = agents.first {
+            c.title = String(localized: "New agent detected — \(a.displayName)")
+            c.body = String(localized: "\(a.displayName) was found on this Mac. Install its YaaKanban hook to track sessions?")
+            c.categoryIdentifier = "new_agent"
+        } else {
+            let names = agents.map(\.displayName).formatted(.list(type: .and))
+            c.title = String(localized: "\(agents.count) new agents detected")
+            c.body = String(localized: "\(names) were found on this Mac. Update hooks in Settings to track their sessions?")
+            c.categoryIdentifier = "new_agents"
+        }
+        c.sound = .default
+        c.userInfo = ["newAgents": agents.map(\.rawValue)]
+        center.add(UNNotificationRequest(identifier: Self.newAgentNotificationId, content: c, trigger: nil))
+    }
+
+    /// Clears the delivered new-agent reminder banner once handled or dismissed.
+    func withdrawNewAgentNotice() {
+        center?.removeDeliveredNotifications(withIdentifiers: [Self.newAgentNotificationId])
+    }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler done: @escaping () -> Void) {
-        let info = response.notification.request.content.userInfo
+        let content = response.notification.request.content
+        let info = content.userInfo
+        if content.categoryIdentifier == "new_agent" || content.categoryIdentifier == "new_agents" {
+            let agents = (info["newAgents"] as? [String] ?? []).compactMap(AgentKind.init(rawValue:))
+            let action: NewAgentAction = response.actionIdentifier == "install_hooks" && !agents.isEmpty
+                ? .install(agents) : .openSettings
+            Task { @MainActor in self.onNewAgentAction?(action) }
+            done()
+            return
+        }
         let key = info["key"] as? String ?? ""
         let request = info["request"] as? String
         let action: Action = switch response.actionIdentifier {

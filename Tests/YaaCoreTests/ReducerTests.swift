@@ -1843,6 +1843,209 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(s.tools.count == 1 && s.latestTool?.isRunning == false && s.latestTool?.output == "hi")
         #expect(s.status == .idle)
     }
+
+    @Test func antigravityLifecycleAndMultiStepTurn() {
+        func ag(_ event: String, _ extra: [String: JSONValue] = [:], at: TimeInterval = 0) -> HookEnvelope {
+            var payload: [String: JSONValue] = [
+                "conversationId": .string("conv-123"),
+                "hookEventName": .string(event),
+                "workspacePaths": .array([.string("/tmp/proj")]),
+                "transcriptPath": .string("/tmp/home/.gemini/antigravity/brain/conv-123/.system_generated/logs/transcript.jsonl"),
+                "modelName": .string("gemini-4"),
+            ]
+            for (k, v) in extra { payload[k] = v }
+            return env(.antigravity, event, payload, at: at)
+        }
+
+        // Single user prompt spanning multiple PreInvocation -> PreToolUse -> PostToolUse loops
+        // must stay ONE uninterrupted turn until Stop arrives.
+        let mid = fold([
+            ag("SessionStart", at: 0),
+            ag("PreInvocation", ["invocationNum": .number(0), "lastUserInput": .string("Fix the test")], at: 1),
+            ag("PreToolUse", ["stepIdx": .number(2), "toolCall": .object([
+                "id": .string("tc1"), "name": .string("run_command"),
+                "args": .object(["CommandLine": .string("make test"), "Cwd": .string("/tmp/proj")]),
+            ])], at: 2),
+            ag("PostToolUse", ["stepIdx": .number(2), "error": .string(""), "toolCall": .object([
+                "id": .string("tc1"), "name": .string("run_command"),
+                "args": .object(["CommandLine": .string("make test")]),
+            ])], at: 3),
+            ag("PreInvocation", ["invocationNum": .number(1), "lastUserInput": .string("Fix the test")], at: 4),
+            ag("PreToolUse", ["stepIdx": .number(4), "toolCall": .object([
+                "id": .string("tc2"), "name": .string("replace_file_content"),
+                "args": .object(["TargetFile": .string("/tmp/proj/App.swift")]),
+            ])], at: 5),
+            ag("PostToolUse", ["stepIdx": .number(4), "error": .string("target not found"), "toolCall": .object([
+                "id": .string("tc2"), "name": .string("replace_file_content"),
+                "args": .object(["TargetFile": .string("/tmp/proj/App.swift")]),
+            ])], at: 6),
+        ])
+        #expect(mid.id == "antigravity:conv-123")
+        #expect(mid.cwd == "/tmp/proj" && mid.title == "Fix the test")
+        #expect(mid.turns.count == 1 && mid.turns[0].interrupted == nil && mid.turns[0].endedAt == nil)
+        #expect(mid.tools.count == 2)
+        #expect(mid.tools[0].summary == "make test" && mid.tools[0].isError == false)
+        #expect(mid.tools[1].summary == "/tmp/proj/App.swift" && mid.tools[1].isError == true && mid.tools[1].output == "target not found")
+        #expect(ToolKind.of(mid.tools[0].name, summary: mid.tools[0].summary) == .verify)
+        #expect(ToolKind.of(mid.tools[1].name, summary: mid.tools[1].summary) == .edit)
+
+        // ask_question and ask_permission move the session to needsInput, and PostToolUse resumes it.
+        let asked = fold([
+            ag("PreToolUse", ["toolCall": .object([
+                "id": .string("tc3"), "name": .string("ask_question"),
+                "args": .object(["questions": .array([.object(["question": .string("Which branch?")])])]),
+            ])], at: 7),
+        ], into: mid)
+        #expect(asked.status == .needsInput && asked.needsInputMessage == "Which branch?")
+        let answered = fold([
+            ag("PostToolUse", ["toolCall": .object(["id": .string("tc3"), "name": .string("ask_question"), "args": .object([:])])], at: 8),
+            ag("PreToolUse", ["toolCall": .object([
+                "id": .string("tc4"), "name": .string("ask_permission"),
+                "args": .object(["Action": .string("write"), "Target": .string("/etc/hosts"), "Reason": .string("Update local host entry")]),
+            ])], at: 9),
+        ], into: asked)
+        #expect(answered.status == .needsInput && answered.needsInputMessage == "Update local host entry")
+
+        // Normal Stop finishes the turn as to-review (idle with unreadSince).
+        let done = fold([
+            ag("PostToolUse", ["toolCall": .object(["id": .string("tc4"), "name": .string("ask_permission"), "args": .object([:])])], at: 10),
+            ag("Stop", ["terminationReason": .string("NO_TOOL_CALL"), "fullyIdle": .bool(true)], at: 11),
+        ], into: answered)
+        #expect(done.status == .idle && done.unreadSince == t0.addingTimeInterval(11))
+        #expect(done.turns.count == 1 && done.turns[0].interrupted == nil)
+
+        // A second turn with the exact same prompt text after Stop opens Turn 2 cleanly.
+        let turn2 = fold([
+            ag("PreInvocation", ["invocationNum": .number(0), "lastUserInput": .string("Fix the test")], at: 15),
+        ], into: done)
+        #expect(turn2.turns.count == 2 && turn2.status == .running)
+
+        // USER_CANCELED marks the turn interrupted and sends no done alert.
+        let canceled = fold([
+            ag("Stop", ["terminationReason": .string("USER_CANCELED"), "fullyIdle": .bool(true)], at: 18),
+        ], into: turn2)
+        #expect(canceled.status == .idle && canceled.turns[1].interrupted == true)
+        #expect(Alerts.between(turn2, canceled) == nil)
+
+        // Desktop app session has no CLI resume command even if launched from a terminal; CLI uses `agy --conversation`.
+        #expect(done.isAntigravityApp && done.resumeCommand == nil)
+        var inheritedTerm = done
+        inheritedTerm.terminal = TerminalContext(termProgram: "waveterm", waveBlockId: "b1")
+        #expect(inheritedTerm.isAntigravityApp && inheritedTerm.resumeCommand == nil)
+        var cliSession = done
+        cliSession.transcriptPath = "/tmp/home/.gemini/antigravity-cli/brain/conv-123/.system_generated/logs/transcript.jsonl"
+        #expect(!cliSession.isAntigravityApp && cliSession.resumeCommand == "agy --conversation 'conv-123'")
+        // Without a transcriptPath, terminal presence disambiguates CLI vs desktop app consistently.
+        var noTranscriptApp = SessionState(agent: .antigravity, sessionId: "conv-123", at: t0)
+        #expect(noTranscriptApp.isAntigravityApp && noTranscriptApp.resumeCommand == nil)
+        noTranscriptApp.terminal = TerminalContext(termProgram: "iTerm.app")
+        #expect(!noTranscriptApp.isAntigravityApp && noTranscriptApp.resumeCommand == "agy --conversation 'conv-123'")
+
+        // Parallel tool batch [ask_permission, view_file]: second tool must not clear `.needsInput`
+        // while `ask_permission` is still running.
+        let parallel = fold([
+            ag("PreInvocation", ["invocationNum": .number(0), "lastUserInput": .string("Check files")], at: 20),
+            ag("PreToolUse", ["toolCall": .object([
+                "id": .string("p1"), "name": .string("ask_permission"),
+                "args": .object(["Reason": .string("Allow network access")]),
+            ])], at: 21),
+            ag("PreToolUse", ["toolCall": .object([
+                "id": .string("p2"), "name": .string("view_file"),
+                "args": .object(["AbsolutePath": .string("/tmp/proj/README.md")]),
+            ])], at: 22),
+            ag("PostToolUse", ["toolCall": .object([
+                "id": .string("p2"), "name": .string("view_file"), "args": .object([:]),
+            ])], at: 23),
+        ], into: canceled)
+        #expect(parallel.status == .needsInput && parallel.needsInputMessage == "Allow network access")
+
+        // Late spooled PreInvocation from Turn 1 must not corrupt a newer active turn.
+        let afterLate = fold([
+            ag("PreInvocation", ["invocationNum": .number(1), "lastUserInput": .string("Fix the test")], at: 4),
+        ], into: parallel)
+        #expect(afterLate.turns.count == parallel.turns.count && afterLate.turns.last?.prompt == "Check files")
+
+        // Workspace-less conversation must not adopt `~/.gemini/config` as its cwd.
+        let noWs = HookEnvelope(agent: .antigravity, event: "PreInvocation", receivedAt: t0,
+                                cwd: "/Users/me/.gemini/config",
+                                payload: .object(["conversationId": .string("c-nows"), "workspacePaths": .array([]),
+                                                  "lastUserInput": .string("hi")]))
+        #expect(Normalizer.normalize(noWs).first?.cwd == nil)
+
+        // Nested invoke_subagent summary & read_url_content classification.
+        let subInput: JSONValue = .object(["Subagents": .array([.object(["Role": .string("Code Reviewer"), "Prompt": .string("Review")])])])
+        #expect(ToolSummary.summarize(tool: "invoke_subagent", input: subInput) == "Code Reviewer")
+        #expect(ToolKind.of("read_url_content", summary: "https://example.com") == .web)
+    }
+
+    @Test func antigravityTranscriptTally() {
+        let lines = [
+            #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello"}"#,
+            #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","input_tokens":20257,"cache_read_tokens":0,"output_tokens":1051,"tool_calls":[{"name":"read_file","args":{}}]}"#,
+            #"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"mentions \"PLANNER_RESPONSE\" and \"USER_INPUT\" inside tool output"}"#,
+            #"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","input_tokens":2479,"cache_read_tokens":462075,"output_tokens":300,"content":"All done."}"#,
+        ].joined(separator: "\n") + "\n"
+        var tally = TranscriptTally(format: .antigravity)
+        tally.consume(Data(lines.utf8))
+        #expect(tally.usage.input == 22736)       // 20257 + 2479 (uncached input, disjoint from cache_read)
+        #expect(tally.usage.cacheRead == 462075)
+        #expect(tally.usage.output == 1351)
+        #expect(tally.usage.context == 464554)    // 2479 + 462075
+        #expect(tally.usage.toolCalls == 1 && tally.usage.tools["read_file"] == 1)
+        #expect(tally.lastReply == "All done.")
+
+        // Next user message clears lastReply until the new response arrives.
+        tally.consume(Data(#"{"step_index":4,"type":"USER_INPUT","content":"next"}"#.utf8) + Data("\n".utf8))
+        #expect(tally.lastReply == nil)
+    }
+
+    @Test func yaakCLIAntigravityHookOutputsRequiredJSON() throws {
+        let fm = FileManager.default
+        let candidates = [
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/out/Products/Debug/yaak"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/debug/yaak"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/arm64-apple-macosx/debug/yaak"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/x86_64-apple-macosx/debug/yaak"),
+        ]
+        guard let yaak = candidates.first(where: { fm.isExecutableFile(atPath: $0.path) }) else { return }
+
+        let dir = URL(fileURLWithPath: "/tmp/yaak-ag-\(UUID().uuidString.prefix(8))")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let paths = Paths(environment: ["YAAK_HOME": dir.path])
+
+        let cases: [(event: String, expectDecision: String?)] = [
+            ("SessionStart", nil),
+            ("PreInvocation", nil),
+            ("PreToolUse", "allow"),
+            ("PostToolUse", nil),
+            ("Stop", "allow"),
+        ]
+        for (event, expectDecision) in cases {
+            let p = Process()
+            p.executableURL = yaak
+            p.arguments = ["hook", "antigravity", event]
+            p.environment = ["HOME": dir.path, "YAAK_HOME": dir.path]
+            let inPipe = Pipe(), outPipe = Pipe()
+            p.standardInput = inPipe
+            p.standardOutput = outPipe
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            let stdin = #"{"conversationId":"c-e2e","hookEventName":"\#(event)","lastUserInput":"test"}"#
+            inPipe.fileHandleForWriting.write(Data(stdin.utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            p.waitUntilExit()
+            #expect(p.terminationStatus == 0, "event=\(event)")
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let parsed = try JSONSerialization.jsonObject(with: outData) as? [String: Any]
+            #expect(parsed != nil, "event=\(event) stdout must be valid JSON")
+            #expect(parsed?["decision"] as? String == expectDecision, "event=\(event)")
+        }
+        var spooled: [WireRequest] = []
+        Wire.drainSpool(paths: paths) { spooled.append($0) }
+        #expect(spooled.count == cases.count)
+        #expect(spooled.allSatisfy { $0.envelope.agent == .antigravity && $0.envelope.payload["conversationId"]?.string == "c-e2e" })
+    }
 }
 
 @Suite struct Search {

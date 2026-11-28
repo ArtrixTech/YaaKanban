@@ -185,6 +185,16 @@ struct MenuContent: View {
                     done { model.settingsTab = .agents; AppWindows.open(.settings) }
                 }
             }
+            if !model.pendingNewAgents.isEmpty {
+                let names = model.pendingNewAgents.map(\.displayName).formatted(.list(type: .and))
+                let title = model.pendingNewAgents.count == 1
+                    ? String(localized: "New agent detected: \(names)")
+                    : String(localized: "\(model.pendingNewAgents.count) new agents found")
+                MenuRow(symbol: "powerplug.fill", title: title) {
+                    done { model.settingsTab = .agents; AppWindows.open(.settings) }
+                }
+                .help(names)
+            }
             Spacer().frame(height: Space.s)
             MenuRow(symbol: "rectangle.on.rectangle", title: model.settings.showPanel ? String(localized: "Hide floating panel") : String(localized: "Show floating panel"),
                     shortcut: "⌥⌘K") { panel.toggle() }
@@ -255,6 +265,42 @@ struct UpdateNotice: View {
     }
 }
 
+/// One line on the floating panel when newly installed supported agent(s) don't have hooks yet.
+struct NewAgentsNotice: View {
+    @Environment(AppModel.self) private var model
+    let agents: [AgentKind]
+
+    var body: some View {
+        Banner(text: text, symbol: "powerplug.fill", tint: .accentColor, compact: true) {
+            Button(actionTitle, action: act).buttonStyle(.action(.ghost, tint: .accentColor, size: .small))
+            IconButton(symbol: "xmark", help: String(localized: "Dismiss")) {
+                withAnimation(.snappy) { model.dismissNewAgents(agents) }
+            }
+        }
+        .help(agents.map(\.displayName).formatted(.list(type: .and)))
+    }
+
+    private var text: String {
+        if agents.count == 1, let a = agents.first {
+            return String(localized: "New agent: \(a.displayName)")
+        }
+        return String(localized: "\(agents.count) new agents found")
+    }
+
+    private var actionTitle: String {
+        agents.count == 1 ? String(localized: "Install") : String(localized: "Update…")
+    }
+
+    private func act() {
+        if agents.count == 1 {
+            withAnimation(.snappy) { model.installNewAgents(agents) }
+        } else {
+            model.settingsTab = .agents
+            AppWindows.open(.settings)
+        }
+    }
+}
+
 /// Top of the menu popover: mark, name, counts and today's figures, all one button to the main window.
 struct MenuHeader: View {
     let summary: String
@@ -296,7 +342,7 @@ struct MenuRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: symbol).font(.ui(.callout)).foregroundStyle(.secondary).frame(width: 16)
-                Text(title).font(.ui(.callout))
+                Text(title).font(.ui(.callout)).lineLimit(1)
                 Spacer(minLength: Space.m)
                 if let shortcut { Text(shortcut).font(.ui(.footnote)).foregroundStyle(.tertiary) }
             }
@@ -470,6 +516,7 @@ struct FloatingPanelView: View {
             // Folded too (narrower), so the cards keep their place when the rail unfolds.
             if settings.showRecentStats { RecentFigures(folded: folded) }
             if !folded, let n = model.updater.notice { UpdateNotice(notice: n).transition(.opacity) }
+            if !folded, !model.pendingNewAgents.isEmpty { NewAgentsNotice(agents: model.pendingNewAgents).transition(.opacity) }
             list
             if !folded { bottomBar }
         }

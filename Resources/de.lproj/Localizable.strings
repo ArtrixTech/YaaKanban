@@ -546,3 +546,24 @@
 "Unregistered" = "Nicht registriert";
 "Use `{session_id}` as a placeholder; it is shell-quoted automatically when resuming." = "Verwende `{session_id}` als Platzhalter; er wird beim Fortsetzen automatisch Shell-escaped.";
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanbans neutrales JSON- & CLI-Flag-Schema (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`).";
+
+/* Antigravity & new-agent reminders */
+"Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect." = "Antigravity hat keinen eigenen Berechtigungs-Hook, daher bleiben Werkzeugfreigaben in Antigravity (Fragen erscheinen weiterhin als Eingabebedarf). Starte eine neue Unterhaltung oder Antigravity neu, damit Hooks greifen.";
+"YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "Der YaaKanban-Hook ist in Antigravity deaktiviert (~/.gemini/config/hooks.json).";
+"Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "Aktiviere ihn in Antigravity unter Customizations → Hooks erneut (oder setze \"enabled\": true) und komm dann hierher zurück.";
+"Install Hook" = "Hook installieren";
+"New agent detected — %@" = "Neuer Agent erkannt — %@";
+"%@ was found on this Mac. Install its YaaKanban hook to track sessions?" = "%@ wurde auf diesem Mac gefunden. YaaKanban-Hook installieren, um Sitzungen zu verfolgen?";
+"%lld new agents detected" = "%lld neue Agents erkannt";
+"%@ were found on this Mac. Update hooks in Settings to track their sessions?" = "%@ wurden auf diesem Mac gefunden. Hooks in den Einstellungen aktualisieren, um ihre Sitzungen zu verfolgen?";
+"Open this conversation in Antigravity?" = "Diese Unterhaltung in Antigravity öffnen?";
+"Open in Antigravity" = "In Antigravity öffnen";
+"New agent detected: %@" = "Neuer Agent erkannt: %@";
+"Dismiss" = "Ignorieren";
+"New agent: %@" = "Neuer Agent: %@";
+"%lld new agents found" = "%lld neue Agents gefunden";
+"Update…" = "Aktualisieren…";
+"New agent detected: %@. Update hooks to track sessions?" = "Neuer Agent erkannt: %@. Hooks aktualisieren, um Sitzungen zu verfolgen?";
+"Install All" = "Alle installieren";
+"Remind when a new agent is detected" = "Bei neu erkanntem Agent erinnern";
+"Notifies you to install hooks when a supported agent is newly found on this Mac." = "Benachrichtigt dich zum Installieren von Hooks, wenn ein unterstützter Agent neu auf diesem Mac gefunden wird.";

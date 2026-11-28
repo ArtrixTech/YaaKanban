@@ -546,3 +546,24 @@
 "Unregistered" = "未註冊";
 "Use `{session_id}` as a placeholder; it is shell-quoted automatically when resuming." = "使用 `{session_id}` 作為預留位置，續接時會自動進行 shell 跳脫。";
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanban 通用 JSON 與命令列參數協定（`prompt`、`tool_start`、`tool_end`、`permission`、`turn_end`）。";
+
+/* Antigravity & new-agent reminders */
+"Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect." = "Antigravity 沒有獨立的權限請求 hook，工具核准仍在 Antigravity 裡進行（提問仍會顯示為需要輸入）。開啟新對話或重啟 Antigravity 後 hook 才會生效。";
+"YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "YaaKanban 的 hook 在 Antigravity 中已停用（~/.gemini/config/hooks.json）。";
+"Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "請在 Antigravity 的 Customizations → Hooks 重新啟用（或將 \"enabled\" 設為 true），再回到這裡。";
+"Install Hook" = "安裝 Hook";
+"New agent detected — %@" = "偵測到新 Agent — %@";
+"%@ was found on this Mac. Install its YaaKanban hook to track sessions?" = "在這台 Mac 上找到 %@。要安裝 YaaKanban hook 以追蹤工作階段嗎？";
+"%lld new agents detected" = "偵測到 %lld 個新 Agent";
+"%@ were found on this Mac. Update hooks in Settings to track their sessions?" = "在這台 Mac 上找到 %@。要前往設定更新 hook 以追蹤工作階段嗎？";
+"Open this conversation in Antigravity?" = "要在 Antigravity 中開啟這個對話嗎？";
+"Open in Antigravity" = "在 Antigravity 中開啟";
+"New agent detected: %@" = "偵測到新 Agent：%@";
+"Dismiss" = "忽略";
+"New agent: %@" = "新 Agent：%@";
+"%lld new agents found" = "發現 %lld 個新 Agent";
+"Update…" = "更新…";
+"New agent detected: %@. Update hooks to track sessions?" = "偵測到新 Agent：%@。要更新 hook 以追蹤工作階段嗎？";
+"Install All" = "全部安裝";
+"Remind when a new agent is detected" = "偵測到新 Agent 時提醒";
+"Notifies you to install hooks when a supported agent is newly found on this Mac." = "在這台 Mac 上新偵測到支援的 Agent 時，提醒你安裝 hook。";

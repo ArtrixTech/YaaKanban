@@ -8,6 +8,8 @@ struct TerminalJumper {
     static let waveBundleId = "dev.commandline.waveterm"
     static let tabbyBundleId = "org.tabby"
     static let codexBundleId = "com.openai.codex"
+    static let antigravityBundleId = "com.google.antigravity"
+    static let antigravityIDEBundleId = "com.google.antigravity-ide"
     let settings: Preferences
 
     enum Outcome { case activated(String), copied }
@@ -20,6 +22,15 @@ struct TerminalJumper {
             Self.askedThisLaunch = true
             explainAccessibility { jump(to: s) }
             return .activated("")
+        }
+        if s.isAntigravityApp, let app = Self.antigravityRunningApp(for: s) {
+            if Self.isEditor(app) {
+                app.activate()
+                EditorWindows.raise(pid: app.processIdentifier, project: s.projectName, agentsFirst: false)
+            } else {
+                app.bringForward()
+            }
+            return .activated(app.localizedName ?? "Antigravity")
         }
         if let t = s.terminal, t.isWave, let wave = NSRunningApplication.runningApplications(withBundleIdentifier: Self.waveBundleId).first {
             let tabs = settings.waveTabSwitching && t.waveTabId != nil && AXIsProcessTrusted()
@@ -35,7 +46,9 @@ struct TerminalJumper {
         }
         // The app the agent runs under: Cursor's own agent has no terminal at all, and an editor's
         // built-in terminal says TERM_PROGRAM=vscode whether it is VS Code or Cursor.
-        if let app = s.agentPid.flatMap(Self.hostApp(of:)) ?? s.terminal?.termProgram.flatMap(Self.app(forTermProgram:)) {
+        if let app = s.agentPid.flatMap(Self.hostApp(of:))
+            ?? s.terminal?.termProgram.flatMap(Self.app(forTermProgram:))
+            ?? Self.antigravityRunningApp(for: s) {
             if app.bundleIdentifier == Self.codexBundleId, let url = Self.codexThreadURL(s.sessionId) {
                 // The Codex app opens a thread from its own URL scheme (`codex://threads/<id>`).
                 if let bundle = app.bundleURL {
@@ -72,6 +85,10 @@ struct TerminalJumper {
     func resume(_ s: SessionState, resumeCommand: String? = nil, agentName: String? = nil,
                 wave: [TerminalContext] = [], waveFailed: @escaping @MainActor () -> Void = {}) -> Outcome {
         let cmd = resumeCommand ?? s.resumeCommand
+        if s.isAntigravityApp, cmd == nil, let appURL = Self.antigravityAppURL(for: s) {
+            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+            return .activated("Antigravity")
+        }
         // The Codex app keeps the thread; opening it is resuming it.
         guard let t = s.terminal, t.termProgram != nil || t.isWave, let cmd else {
             if let url = Self.codexAppThread(s) {
@@ -120,6 +137,9 @@ struct TerminalJumper {
 
     /// Whether this jump would use Accessibility: a Wave or Tabby tab, or an editor's project window.
     private func needsAccessibility(_ s: SessionState) -> Bool {
+        if s.isAntigravityApp {
+            return Self.antigravityRunningApp(for: s).map(Self.isEditor) ?? false
+        }
         if let t = s.terminal, t.isWave {
             return settings.waveTabSwitching && t.waveTabId != nil
                 && !NSRunningApplication.runningApplications(withBundleIdentifier: Self.waveBundleId).isEmpty
@@ -128,7 +148,9 @@ struct TerminalJumper {
             return settings.waveTabSwitching && s.agentPid != nil
                 && !NSRunningApplication.runningApplications(withBundleIdentifier: Self.tabbyBundleId).isEmpty
         }
-        guard let app = s.agentPid.flatMap(Self.hostApp(of:)) ?? s.terminal?.termProgram.flatMap(Self.app(forTermProgram:))
+        guard let app = s.agentPid.flatMap(Self.hostApp(of:))
+            ?? s.terminal?.termProgram.flatMap(Self.app(forTermProgram:))
+            ?? Self.antigravityRunningApp(for: s)
         else { return false }
         return app.bundleIdentifier != Self.codexBundleId && Self.isEditor(app)
     }
@@ -156,6 +178,7 @@ struct TerminalJumper {
     /// For Wave this also needs a working token, which only the caller knows.
     static func runsResume(_ s: SessionState, resumeCommand: String? = nil) -> Bool {
         if codexAppThread(s) != nil { return true }
+        if (resumeCommand ?? s.resumeCommand) == nil && antigravityAppURL(for: s) != nil { return true }
         guard let t = s.terminal else { return false }
         return (resumeCommand ?? s.resumeCommand) != nil
             && (t.isWave || t.termProgram == "Apple_Terminal" || t.termProgram == "iTerm.app")
@@ -202,6 +225,26 @@ struct TerminalJumper {
         return codexThreadURL(s.sessionId)
     }
 
+    /// Bundle id for an Antigravity App or IDE session (authoritative via `SessionState.isAntigravityApp`).
+    static func antigravityBundleId(for s: SessionState) -> String? {
+        guard s.isAntigravityApp else { return nil }
+        return s.transcriptPath?.contains("/.gemini/antigravity-ide/") == true ? antigravityIDEBundleId : antigravityBundleId
+    }
+
+    static func antigravityRunningApp(for s: SessionState) -> NSRunningApplication? {
+        guard let primary = antigravityBundleId(for: s) else { return nil }
+        let fallback = primary == antigravityIDEBundleId ? antigravityBundleId : antigravityIDEBundleId
+        return NSRunningApplication.runningApplications(withBundleIdentifier: primary).first
+            ?? NSRunningApplication.runningApplications(withBundleIdentifier: fallback).first
+    }
+
+    static func antigravityAppURL(for s: SessionState) -> URL? {
+        guard let primary = antigravityBundleId(for: s) else { return nil }
+        let fallback = primary == antigravityIDEBundleId ? antigravityBundleId : antigravityIDEBundleId
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: primary)
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: fallback)
+    }
+
     /// First ancestor of the agent that is a regular app (a terminal or an editor).
     static func hostApp(of pid: Int32) -> NSRunningApplication? {
         var cur = pid
@@ -217,7 +260,7 @@ struct TerminalJumper {
     }
 
     static let editors: Set<String> = ["com.todesktop.230313mzl4w4u92", "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders",
-                                       "com.exafunction.windsurf", "dev.zed.Zed"]
+                                       "com.exafunction.windsurf", "dev.zed.Zed", antigravityIDEBundleId]
     static func isEditor(_ app: NSRunningApplication) -> Bool { app.bundleIdentifier.map(editors.contains) ?? false }
 
     /// Marks the session's Wave block so it is easy to spot (used when it needs attention).

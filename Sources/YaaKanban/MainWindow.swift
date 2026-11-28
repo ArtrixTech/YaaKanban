@@ -116,10 +116,10 @@ private struct MainSidebar: View {
         return model.allSessions.filter { !active.contains($0.id) }
     }
 
-    /// Agents whose hooks wait for approval, and an update ready to install.
+    /// Agents whose hooks wait for approval, newly detected agents without hooks, and an update ready to install.
     private var settingsBadge: Int {
         let ready = if case .ready = model.updater.phase { 1 } else { 0 }
-        return model.integrationIssues.count + ready
+        return model.integrationIssues.count + model.pendingNewAgents.count + ready
     }
 
     private func select(_ id: String) {

@@ -10,7 +10,6 @@ struct SettingsView: View {
 
     @Environment(AppModel.self) private var model
     @Binding var tab: Tab
-    @State private var integrationMessage: String?
     @State private var refresh = 0
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var language = AppLanguage.override
@@ -62,6 +61,24 @@ struct SettingsView: View {
 extension SettingsView {
     private var agents: some View {
         VStack(alignment: .leading, spacing: 28) {
+            if !model.pendingNewAgents.isEmpty {
+                let names = model.pendingNewAgents.map(\.displayName).formatted(.list(type: .and))
+                let actionLabel = model.pendingNewAgents.count == 1 ? String(localized: "Install") : String(localized: "Install All")
+                Banner(text: String(localized: "New agent detected: \(names). Update hooks to track sessions?"),
+                       symbol: "powerplug.fill", tint: .accentColor) {
+                    Button(actionLabel) {
+                        let targets = model.pendingNewAgents
+                        let msgs = targets.compactMap { Integrations.named($0).map { model.applyIntegration($0, install: true) } }
+                        model.integrationMessage = msgs.isEmpty ? nil : msgs.joined(separator: "\n")
+                        refresh += 1
+                    }
+                    .buttonStyle(.action(.primary, size: .small))
+                    Button("Dismiss") {
+                        withAnimation(.snappy) { model.dismissNewAgents() }
+                    }
+                    .buttonStyle(.action(.ghost, size: .small))
+                }
+            }
             GroupSection(title: Text("Built-in agents"),
                          footer: Text("Once installed, the agent sends session status and approval requests to YaaKanban through hooks.")) {
                 // Only agents found on this Mac (or with our hooks still in place) are listed.
@@ -113,7 +130,7 @@ extension SettingsView {
 
     /// The outcome of the last install, uninstall or login-item change, selectable for copying.
     @ViewBuilder private var message: some View {
-        if let integrationMessage {
+        if let integrationMessage = model.integrationMessage {
             Text(integrationMessage).font(.ui(.footnote)).foregroundStyle(.secondary).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -135,6 +152,12 @@ extension SettingsView {
                 }
                 SettingRow(String(localized: "No system notifications while Wave is in front"), symbol: "bell.slash.fill", tint: .gray) {
                     Switch(isOn: $settings.suppressWhenWaveFrontmost)
+                }
+                SettingRow(String(localized: "Remind when a new agent is detected"),
+                           detail: String(localized: "Notifies you to install hooks when a supported agent is newly found on this Mac."),
+                           symbol: "powerplug.fill", tint: .blue) {
+                    Switch(isOn: $settings.remindNewAgents)
+                        .onChange(of: settings.remindNewAgents) { _, _ in model.checkIntegrations() }
                 }
             }
             GroupSection(title: Text("Session reminders"), footer: Text("Review flashing counts only time you're at the computer (1 minute without keyboard or mouse, or sleep, counts as away). A reviewed session that hasn't run since turns gradually blue from \u{201C}Start tinting\u{201D}, is bluest halfway between that and \u{201C}Keep reviewed sessions\u{201D}, and fades back to gray and leaves the floating panel when the retention ends. Time counts from when the session ended or you last opened it; opening it again restarts the clock.")) {
@@ -224,7 +247,7 @@ extension SettingsView {
                     Switch(isOn: $launchAtLogin)
                         .onChange(of: launchAtLogin) { _, on in
                             do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
-                            catch { integrationMessage = String(localized: "Couldn't change the login item: \(error.localizedDescription)") }
+                            catch { model.integrationMessage = String(localized: "Couldn't change the login item: \(error.localizedDescription)") }
                         }
                 }
                 SettingRow(String(localized: "Language"), symbol: "globe", tint: .blue) {
@@ -332,7 +355,7 @@ extension SettingsView {
     }
 
     private func apply(_ i: any Integration, install: Bool) {
-        integrationMessage = model.applyIntegration(i, install: install)
+        model.integrationMessage = model.applyIntegration(i, install: install)
         refresh += 1
     }
 

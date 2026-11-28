@@ -7,6 +7,11 @@ the update.
 
 ## [Unreleased]
 
+### Added
+
+- Antigravity support: connects to Antigravity App, CLI (`agy`), and IDE via `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), with token usage and reply tracking from `transcript.jsonl`, `ask_question` / `ask_permission` needs-input detection, `agy --conversation` CLI resume, and Antigravity app activation.
+- New agent detection reminder: when a newly installed supported agent is detected on your Mac without YaaKanban hooks yet, YaaKanban notifies you (system notification with an Install Hook action, dismissible floating-panel banner, menu-bar row, and Settings › Agent integrations banner) so you can update hooks in one click. Toggleable in Settings › Alerts.
+
 ## [0.2.8] - 2026-11-26
 
 ### Added

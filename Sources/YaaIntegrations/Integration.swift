@@ -76,7 +76,7 @@ public enum Integrations {
                                                 DeepSeekIntegration(), QwenIntegration(), DroidIntegration(),
                                                 CopilotIntegration(), GeminiIntegration(), ZCodeIntegration(),
                                                 KiroIntegration(), KimiIntegration(), ClineIntegration(),
-                                                OmpIntegration(), WindsurfIntegration()]
+                                                OmpIntegration(), WindsurfIntegration(), AntigravityIntegration()]
 
     public static func named(_ agent: AgentKind) -> (any Integration)? { all.first { $0.agent == agent } }
 

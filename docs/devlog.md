@@ -1,5 +1,19 @@
 # Devlog
 
+## feat(antigravity): add Antigravity support and new-agent hook reminder
+
+`PENDING` | 2026-11-28
+
+- **Changes**:
+  - **Antigravity integration**: Added `AgentKind.antigravity`, `AntigravityIntegration` (`Sources/YaaIntegrations/Antigravity.swift`, managing top-level `"yaakanban"` entry in `~/.gemini/config/hooks.json` with flat arrays for `SessionStart`/`PreInvocation`/`Stop`, `"*"` matcher-grouped arrays for `PreToolUse`/`PostToolUse`, `enabled: false` `.needsAuthorization` check, foreign hook preservation, and bare `~/.gemini` exclusion), protojson stdout replies in `yaak hook antigravity` (`{"decision":"allow"}` for `PreToolUse`/`Stop`, `{}` otherwise), `AgentEvent.Kind.invocationStart` for multi-step `PreInvocation` turns, `Normalizer.antigravitySchema` (`ask_question`/`ask_permission` -> `.needsInput`, `USER_CANCELED` -> `.interrupted`, ignoring `~/.gemini/config` fallback cwd), PascalCase tool summaries & `ToolKind` mapping, `TranscriptTally.Format.antigravity` (`PLANNER_RESPONSE` uncached+cached tokens and reply extraction), `isAntigravityApp` routing in `TerminalJumper` (app activation vs `agy --conversation <id>` CLI resume), and `CallerLink.hosts` support.
+  - **New-agent hook reminder**: Added `NewAgentDetector` (`Sources/YaaCore/NewAgentReminder.swift`), `Preferences` persistence (`remindNewAgents`, `knownDetectedAgents`, `notifiedNewAgents`), `NSWorkspace.didLaunchApplicationNotification` observer + launch/60 s rechecks in `AppModel`, `Notifier` `"new_agent"`/`"new_agents"` categories with Install actions, compact `NewAgentsNotice` banner on `FloatingPanelView`, menu-bar row, Settings badge, Settings › Agent integrations top banner, and Settings › Alerts toggle.
+  - Updated all 9 `Resources/*.lproj/Localizable.strings` (521 keys), `Architecture.md`, `docs/spec.md`, `CHANGELOG.md`, and added tests (`InstallerTests.antigravity`, `ReducerTests` Antigravity lifecycle/transcript/CLI JSON tests, `NewAgentReminderTests`).
+- **Reason**: Antigravity (App, `agy` CLI, IDE) had no built-in hook integration, and users installing a new supported agent had no prompt to wire up YaaKanban hooks.
+- **User feedback**: "你看一下，现在我们的项目还不支持 Anti Gravity，因为我自己用了一下，发现 Anti Gravity 是没有反应的，需要你接入。同时还有一个新的功能需要加入，就是在有新的 Agent 被安装，就是在我们已经支持的列表里面被安装到用户的电脑里的时候，去提醒用户是否要更新 Hook"
+- **Process**: Verified Antigravity hook contract against official `antigravity.google/docs/hooks.md`, local builtin docs (`agy-customizations`/`antigravity_guide`), `Antigravity.app` Info.plist (`com.google.antigravity`), `agy --help`, and real `transcript.jsonl` payloads. Independent adversarial review caught 14 issues (including inverted `input_tokens` vs `cache_read_tokens` accounting in `Usage.swift`, mid-Setup-Guide reminder leak, `isInstalled` scoping outside `root["yaakanban"]`, stale multi-agent notification actions, Antigravity App-launched-from-terminal misrouting, late spooled `PreInvocation` guard, swallowed install errors, and Swift 6 concurrency warning); all fixed and re-verified with `make build`, `make test` (292 tests / 48 suites, 0 new warnings), `make l10n` (521 keys, 0 problems across all 9 locales), and `make install`.
+- **Result**: Local `YaaKanban.app` built, signed, installed, and listening; `yaak status` reports `antigravity: notInstalled` and `yaak install --agent antigravity --dry-run` produces the expected `~/.gemini/config/hooks.json` without modifying user hook configs.
+- **Notes**: Antigravity `PreToolUse` requires `{"decision":"allow"}` (which delegates to default approval policy rather than bypassing it; empty stdout or `{}` fails closed). `PLANNER_RESPONSE.input_tokens` is uncached input disjoint from `cache_read_tokens`, so context size is `input_tokens + cache_read_tokens`.
+
 ## fix(build): pass -isysroot to linker under Swift 6.4 swiftbuild
 
 `2db8a88` | 2026-11-26

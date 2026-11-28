@@ -546,3 +546,24 @@
 "Unregistered" = "Не зарегистрирован";
 "Use `{session_id}` as a placeholder; it is shell-quoted automatically when resuming." = "Используйте `{session_id}` как заполнитель; при возобновлении он автоматически экранируется для shell.";
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "Нейтральный JSON и CLI-флаги YaaKanban (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`).";
+
+/* Antigravity & new-agent reminders */
+"Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect." = "В Antigravity нет отдельного хука запросов разрешений, поэтому подтверждения инструментов остаются в Antigravity (вопросы по-прежнему отображаются как ожидание ввода). Начните новый диалог или перезапустите Antigravity, чтобы хуки заработали.";
+"YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "Хук YaaKanban отключён в Antigravity (~/.gemini/config/hooks.json).";
+"Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "Включите его снова в Antigravity в разделе Customizations → Hooks (или задайте \"enabled\": true), затем вернитесь сюда.";
+"Install Hook" = "Установить хук";
+"New agent detected — %@" = "Обнаружен новый агент — %@";
+"%@ was found on this Mac. Install its YaaKanban hook to track sessions?" = "На этом Mac найден %@. Установить хук YaaKanban для отслеживания сессий?";
+"%lld new agents detected" = "Обнаружено новых агентов: %lld";
+"%@ were found on this Mac. Update hooks in Settings to track their sessions?" = "На этом Mac найдены %@. Обновить хуки в настройках для отслеживания их сессий?";
+"Open this conversation in Antigravity?" = "Открыть этот диалог в Antigravity?";
+"Open in Antigravity" = "Открыть в Antigravity";
+"New agent detected: %@" = "Обнаружен новый агент: %@";
+"Dismiss" = "Скрыть";
+"New agent: %@" = "Новый агент: %@";
+"%lld new agents found" = "Найдено новых агентов: %lld";
+"Update…" = "Обновить…";
+"New agent detected: %@. Update hooks to track sessions?" = "Обнаружен новый агент: %@. Обновить хуки для отслеживания сессий?";
+"Install All" = "Установить все";
+"Remind when a new agent is detected" = "Напоминать при обнаружении нового агента";
+"Notifies you to install hooks when a supported agent is newly found on this Mac." = "Уведомляет об установке хуков, когда на этом Mac впервые обнаруживается поддерживаемый агент.";

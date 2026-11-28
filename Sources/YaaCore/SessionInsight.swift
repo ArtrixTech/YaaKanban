@@ -12,9 +12,9 @@ public enum ToolKind: String, CaseIterable, Sendable {
         if editTools.contains(n) { return .edit }
         if readTools.contains(n) { return .explore }
         if n.contains("search") && !n.contains("web") || n.hasPrefix("grep") || n.hasPrefix("glob") { return .explore }
-        if n.contains("web") || n.contains("fetch") || n.contains("browser") { return .web }
+        if n.contains("web") || n.contains("fetch") || n.contains("browser") || n.contains("url") { return .web }
         if n.contains("agent") || n == "task" || n.hasPrefix("collaboration") || n.hasPrefix("subagent")
-            || n == "sendmessage" || n.contains("workflow") { return .delegate }
+            || n == "sendmessage" || n == "send_message" || n.contains("workflow") { return .delegate }
         if n.hasPrefix("ctx_execute") || n.hasSuffix("execute_python") { return .run }
         return .other
     }
@@ -33,13 +33,15 @@ public enum ToolKind: String, CaseIterable, Sendable {
     }
 
     static let shells: Set<String> = ["bash", "shell", "exec_command", "local_shell", "run_terminal_cmd", "shell_command",
-                                      "run_shell_command", "execute_command", "terminal"]
+                                      "run_shell_command", "execute_command", "terminal", "run_command"]
     static let editTools: Set<String> = ["edit", "write", "multiedit", "notebookedit", "apply_patch", "str_replace",
-                                         "create", "delete_file", "write_file", "edit_file", "replace", "write_code",
+                                         "create", "delete_file", "write_file", "write_to_file", "edit_file", "replace",
+                                         "replace_file_content", "multi_replace_file_content", "write_code",
                                          "str_replace_editor", "create_file"]
-    static let fileTools: Set<String> = ["read", "view", "read_file", "read_code", "view_image", "notebookread"]
-    static let readTools: Set<String> = fileTools.union(["ls", "find", "list_dir", "list_directory", "codebase_search",
-                                                         "file_search", "grep_search", "read_many_files", "glob", "grep"])
+    static let fileTools: Set<String> = ["read", "view", "read_file", "view_file", "read_code", "view_image", "notebookread"]
+    static let readTools: Set<String> = fileTools.union(["ls", "find", "find_by_name", "list_dir", "list_directory",
+                                                         "codebase_search", "file_search", "grep_search",
+                                                         "read_many_files", "glob", "grep"])
 
     /// A shell command: builds and tests verify, looking around explores, the rest runs.
     static func command(_ cmd: String) -> ToolKind {

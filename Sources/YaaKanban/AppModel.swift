@@ -37,6 +37,10 @@ final class AppModel {
     private(set) var integrationIssues: [AgentKind: [String]] = [:]
     /// Agents found on this Mac without our hooks: their sessions show only what a scan can see.
     private(set) var unhookedAgents: Set<AgentKind> = []
+    /// Newly detected supported agents without hooks yet, surfaced as a dismissible reminder.
+    private(set) var pendingNewAgents: [AgentKind] = []
+    /// Outcome of the latest integration install/uninstall (shown in Settings › Agent integrations).
+    var integrationMessage: String?
     /// User-defined custom agent profiles loaded from `paths.customAgents`.
     private(set) var customAgents: [CustomAgent] = []
     /// No integration installed at all: the panel and menu point to the setup guide.
@@ -311,15 +315,24 @@ final class AppModel {
         notifier.onAction = { [weak self] key, requestId, action in
             self?.handleNotificationAction(key: key, requestId: requestId, action: action)
         }
+        notifier.onNewAgentAction = { [weak self] action in
+            self?.handleNewAgentNotification(action)
+        }
         notifier.setUp()
 
-        checkIntegrations()
+        checkIntegrations(notifyNewAgents: false)
         if !settings.setupDone {
             // Someone who already connected agents (an older version) needs no guide.
             if noIntegrations { showSetupAtLaunch = true } else { settings.setupDone = true }
         }
-        // Without the guide nothing else asks; asking again is a no-op.
-        if !showSetupAtLaunch { notifier.requestAuthorization() }
+        // Settle pending new-agent reminders now that `setupDone` is finalized, and post any
+        // system notification only after notification authorization has been requested.
+        if !showSetupAtLaunch {
+            checkIntegrations(notifyNewAgents: false)
+            notifier.requestAuthorization { [weak self] _ in
+                Task { @MainActor in self?.checkIntegrations() }
+            }
+        }
         timers.append(Timer(timeInterval: 10, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         })
@@ -337,6 +350,16 @@ final class AppModel {
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.awaySince = self?.awaySince ?? Date() }
+        }
+        // Notice newly installed agent apps shortly after their first launch creates their config directory.
+        ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated {
+                guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let bid = app.bundleIdentifier, Self.watchedAgentBundles.contains(bid) else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    Task { @MainActor in self?.checkIntegrations() }
+                }
+            }
         }
         // Auto review: on switching apps at once, then every second while a terminal is in front.
         // Also poll Claude PID files at 1 Hz while a Claude session waits on input, so approving or
@@ -405,17 +428,28 @@ final class AppModel {
         (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
 
-    /// Re-reads each installed integration's authorization state from the agents' own files.
-    func checkIntegrations() {
+    private static let watchedAgentBundles: Set<String> = [
+        TerminalJumper.antigravityBundleId, TerminalJumper.antigravityIDEBundleId,
+        TerminalJumper.codexBundleId, "com.todesktop.230313mzl4w4u92", "com.exafunction.windsurf",
+    ]
+
+    /// Re-reads each installed integration's authorization state from the agents' own files,
+    /// and spots newly installed supported agents that don't have YaaKanban hooks yet.
+    func checkIntegrations(notifyNewAgents: Bool = true) {
         let home = Paths.home()
         var issues: [AgentKind: [String]] = [:]
         var unhooked: Set<AgentKind> = []
+        var detected: [AgentKind] = []
         var installed = 0
         for i in Integrations.all {
             guard i.isInstalled(home: home) else {
-                if i.isDetected(home: home) { unhooked.insert(i.agent) }
+                if i.isDetected(home: home) {
+                    detected.append(i.agent)
+                    unhooked.insert(i.agent)
+                }
                 continue
             }
+            detected.append(i.agent)
             installed += 1
             let steps = i.pendingSteps(home: home)
             if !steps.isEmpty { issues[i.agent] = steps }
@@ -423,9 +457,81 @@ final class AppModel {
         let loadedCustom = CustomAgentStore.load(from: paths.customAgents)
         if loadedCustom != customAgents { customAgents = loadedCustom }
         let hasCustom = !customAgents.isEmpty || sessions.values.contains { $0.agent == .custom && $0.hooked }
+        let noneInstalled = installed == 0 && !hasCustom
         if issues != integrationIssues { integrationIssues = issues }
         if unhooked != unhookedAgents { unhookedAgents = unhooked }
-        if (installed == 0 && !hasCustom) != noIntegrations { noIntegrations = (installed == 0 && !hasCustom) }
+        if noneInstalled != noIntegrations { noIntegrations = noneInstalled }
+
+        let res = NewAgentDetector.evaluate(
+            detected: detected, uninstalled: unhooked, known: settings.knownDetectedAgents,
+            setupDone: settings.setupDone, remindEnabled: settings.remindNewAgents
+        )
+        if res.known != settings.knownDetectedAgents { settings.knownDetectedAgents = res.known }
+        if res.pending != pendingNewAgents { pendingNewAgents = res.pending }
+
+        let oldNotified = settings.notifiedNewAgents
+        let pendingRaw = Set(res.pending.map(\.rawValue))
+        let pruned = oldNotified.intersection(pendingRaw)
+        if pruned != oldNotified { settings.notifiedNewAgents = pruned }
+
+        if res.pending.isEmpty {
+            if !oldNotified.isEmpty { notifier.withdrawNewAgentNotice() }
+        } else if notifyNewAgents {
+            let unnotified = res.pending.filter { !pruned.contains($0.rawValue) }
+            if !unnotified.isEmpty {
+                settings.notifiedNewAgents.formUnion(unnotified.map(\.rawValue))
+                notifier.postNewAgents(res.pending)
+            } else if pruned != oldNotified {
+                // Some previously announced agent was installed/dismissed: clear the stale banner.
+                notifier.withdrawNewAgentNotice()
+            }
+        }
+    }
+
+    /// Installs hooks for newly detected agents; opens Settings if any failed or still need approval.
+    func installNewAgents(_ agents: [AgentKind]) {
+        var needsSettings = false
+        var messages: [String] = []
+        for a in agents {
+            guard let i = Integrations.named(a) else { continue }
+            messages.append(applyIntegration(i, install: true))
+            if unhookedAgents.contains(a) || integrationIssues[a] != nil { needsSettings = true }
+        }
+        if !messages.isEmpty { integrationMessage = messages.joined(separator: "\n") }
+        if pendingNewAgents.isEmpty { notifier.withdrawNewAgentNotice() }
+        if needsSettings {
+            settingsTab = .agents
+            AppWindows.open(.settings)
+        }
+    }
+
+    /// Dismisses the reminder for `agents` (or all pending ones) and remembers them so they don't nag again.
+    func dismissNewAgents(_ agents: [AgentKind]? = nil) {
+        let targets = agents ?? pendingNewAgents
+        guard !targets.isEmpty else { return }
+        let hadNotified = !settings.notifiedNewAgents.isEmpty
+        let ack = NewAgentDetector.acknowledge(targets, known: settings.knownDetectedAgents, pending: pendingNewAgents)
+        settings.knownDetectedAgents = ack.known
+        pendingNewAgents = ack.pending
+        for a in targets { settings.notifiedNewAgents.remove(a.rawValue) }
+        if hadNotified { notifier.withdrawNewAgentNotice() }
+    }
+
+    private func handleNewAgentNotification(_ action: Notifier.NewAgentAction) {
+        notificationActedAt = Date()
+        switch action {
+        case .install(let agents):
+            let actionable = agents.filter { pendingNewAgents.contains($0) && unhookedAgents.contains($0) }
+            if actionable.isEmpty {
+                settingsTab = .agents
+                AppWindows.open(.settings)
+            } else {
+                installNewAgents(actionable)
+            }
+        case .openSettings:
+            settingsTab = .agents
+            AppWindows.open(.settings)
+        }
     }
 
     // MARK: Custom agents
@@ -575,8 +681,18 @@ final class AppModel {
         }
     }
 
-    /// The guide was finished or closed: it stays closed, and notifications are asked for if not yet.
+    /// The guide was finished or closed: it stays closed, all agents just shown in it count as seen,
+    /// and notifications are asked for if not yet.
     func finishSetup() {
+        let home = Paths.home()
+        var seen = settings.knownDetectedAgents ?? []
+        for i in Integrations.all where i.isDetected(home: home) || i.isInstalled(home: home) {
+            seen.insert(i.agent.rawValue)
+        }
+        settings.knownDetectedAgents = seen
+        pendingNewAgents = []
+        settings.notifiedNewAgents = []
+        notifier.withdrawNewAgentNotice()
         settings.setupDone = true
         notifier.requestAuthorization()
     }
@@ -859,8 +975,8 @@ final class AppModel {
                 update(key, alert: false) { s in
                     guard var s else { return nil }
                     s.usage = r.usage
-                    // Claude's reply comes from the transcript peek; Codex has none, so use the tally's.
-                    if s.agent == .codex {
+                    // Claude's reply comes from the transcript peek; Codex and Antigravity have none, so use the tally's.
+                    if s.agent == .codex || s.agent == .antigravity {
                         var p = s.peek ?? TranscriptPeek()
                         p.lastReply = r.lastReply
                         s.peek = p
@@ -1209,14 +1325,15 @@ final class AppModel {
             : cmd == nil && s.agent == .custom ? String(localized: "No resume command is configured for \(agentName)")
             : s.terminal?.termProgram == "waveterm" ? String(localized: "It’s not known which Wave tab it was in")
             : String(localized: "\(name) doesn’t accept typed-in commands from other apps")
-        Self.reopenAlert(s, agentName: agentName, cannotRun: why.map { ($0, name) }).runLater { [self] answer in
+        let canCopy = cmd != nil
+        Self.reopenAlert(s, agentName: agentName, canCopy: canCopy, cannotRun: why.map { ($0, name) }).runLater { [self] answer in
             switch answer {
             case .alertFirstButtonReturn:
                 telemetry.count(.resume)
                 jumper.resume(s, resumeCommand: cmd, agentName: agentName, wave: runners) {
                     Self.tellResumeFailed(s, agentName: agentName)
                 }
-            case .alertSecondButtonReturn:
+            case .alertSecondButtonReturn where canCopy:
                 telemetry.count(.resume)
                 copyResume(s)
             default: break
@@ -1251,7 +1368,7 @@ final class AppModel {
     }
 
     /// `cannotRun`: why the command can't be typed in for the user, and the terminal to go to.
-    private static func reopenAlert(_ s: SessionState, agentName: String, cannotRun: (why: String, app: String)?) -> NSAlert {
+    private static func reopenAlert(_ s: SessionState, agentName: String, canCopy: Bool, cannotRun: (why: String, app: String)?) -> NSAlert {
         let alert = NSAlert()
         if let icon = BrandMark.image { alert.icon = icon }
         alert.messageText = String(localized: "\(agentName) is no longer running")
@@ -1263,11 +1380,14 @@ final class AppModel {
             // The Codex app keeps the thread: reopening it is opening the app at that conversation.
             alert.informativeText = String(localized: "Open this conversation in the Codex app?")
             alert.addButton(withTitle: String(localized: "Open in Codex"))
+        } else if TerminalJumper.antigravityAppURL(for: s) != nil {
+            alert.informativeText = String(localized: "Open this conversation in Antigravity?")
+            alert.addButton(withTitle: String(localized: "Open in Antigravity"))
         } else {
             alert.informativeText = String(localized: "Reopen this session in its original terminal?")
             alert.addButton(withTitle: String(localized: "Reopen"))
         }
-        alert.addButton(withTitle: String(localized: "Copy Resume Command"))
+        if canCopy { alert.addButton(withTitle: String(localized: "Copy Resume Command")) }
         alert.addButton(withTitle: String(localized: "Cancel"))
         return alert
     }

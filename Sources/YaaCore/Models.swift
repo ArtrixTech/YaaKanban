@@ -18,6 +18,7 @@ public enum AgentKind: String, Codable, CaseIterable, Sendable {
     case cline
     case omp
     case windsurf
+    case antigravity
     case custom
 
     public var displayName: String {
@@ -39,6 +40,7 @@ public enum AgentKind: String, Codable, CaseIterable, Sendable {
         case .cline: return "Cline"
         case .omp: return "omp"
         case .windsurf: return "Windsurf"
+        case .antigravity: return "Antigravity"
         case .custom: return "Custom"
         }
     }
@@ -150,7 +152,7 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
 public enum CallerLink {
     /// Agents whose hook process is an editor or app that also hosts its terminals; an agent started
     /// in such a terminal by hand is not called by them.
-    static let hosts: Set<AgentKind> = [.cursor, .windsurf]
+    static let hosts: Set<AgentKind> = [.cursor, .windsurf, .antigravity]
 
     /// Key of the session that called `s`, the nearest ancestor first; nil when it was not called.
     public static func caller(of s: SessionState, ancestors: [Int32], among sessions: some Collection<SessionState>) -> String? {
@@ -192,6 +194,10 @@ public struct AgentEvent: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case sessionStart
         case promptSubmitted(String)
+        /// A model call within a turn (Antigravity's `PreInvocation`): starts a new turn when
+        /// idle or when the user's prompt changed, else keeps the open turn running without
+        /// marking it interrupted.
+        case invocationStart(prompt: String?)
         case toolStart(id: String, name: String, input: JSONValue)
         case toolEnd(id: String, name: String, output: String?, isError: Bool)
         case needsInput(String)
@@ -469,8 +475,21 @@ public struct SessionState: Codable, Equatable, Identifiable, Sendable {
         case .omp: return "omp --resume \(id)"
         // Cascade conversations are resumed inside the editor.
         case .windsurf: return nil
+        // Antigravity CLI (`agy`) resumes by conversation id; desktop app / IDE threads reopen in-app.
+        case .antigravity: return isAntigravityApp ? nil : "agy --conversation \(id)"
         case .custom: return customAgent?.resumeCommand(sessionId: sessionId)
         }
+    }
+
+    /// Whether an Antigravity session ran in the desktop App or IDE (rather than `agy` CLI).
+    /// `transcriptPath` is authoritative when present so apps launched from a terminal don't read as CLI.
+    public var isAntigravityApp: Bool {
+        guard agent == .antigravity else { return false }
+        if let p = transcriptPath {
+            if p.contains("/.gemini/antigravity-cli/") { return false }
+            if p.contains("/.gemini/antigravity/") || p.contains("/.gemini/antigravity-ide/") { return true }
+        }
+        return terminal?.termProgram == nil && terminal?.isWave != true
     }
 
     /// How long an ended session keeps its Wave token, so it can be resumed in its tab.
