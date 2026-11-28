@@ -123,8 +123,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             let agents = (info["newAgents"] as? [String] ?? []).compactMap(AgentKind.init(rawValue:))
             let action: NewAgentAction = response.actionIdentifier == "install_hooks" && !agents.isEmpty
                 ? .install(agents) : .openSettings
-            Task { @MainActor in self.onNewAgentAction?(action) }
-            done()
+            nonisolated(unsafe) let finish = done
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.onNewAgentAction?(action)
+                    finish()
+                }
+            }
             return
         }
         let key = info["key"] as? String ?? ""
@@ -134,8 +139,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case "deny": .deny
         default: .open
         }
-        Task { @MainActor in self.onAction?(key, request, action) }
-        done()
+        nonisolated(unsafe) let finish = done
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.onAction?(key, request, action)
+                finish()
+            }
+        }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification,

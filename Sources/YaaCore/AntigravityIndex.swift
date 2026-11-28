@@ -5,17 +5,31 @@ import SQLite3
 public struct AntigravitySummary: Equatable, Sendable {
     public var title: String?
     public var parentId: String?
+    public var status: String?
+    public var notFullyIdle: Bool
+    public var killed: Bool
 
-    public init(title: String? = nil, parentId: String? = nil) {
+    public init(title: String? = nil, parentId: String? = nil, status: String? = nil,
+                notFullyIdle: Bool = false, killed: Bool = false) {
         self.title = title
         self.parentId = parentId
+        self.status = status
+        self.notFullyIdle = notFullyIdle
+        self.killed = killed
     }
+
+    /// True while Antigravity reports active work (planner running, or turn idle while waiting on
+    /// background commands, subagents, workflows, or timers). Mirrors Antigravity's own `notFullyIdle`.
+    public var isBackgroundWorking: Bool { !killed && notFullyIdle }
 }
 
 /// Read-only, mtime-cached lookup over Antigravity's local `conversation_summaries.db`
 /// (`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity-ide`).
-/// Supplies real conversation titles (auto-generated or user-renamed) and subagent parent links.
+/// Supplies real conversation titles, subagent parent links, and background-work (`not_fully_idle`) state.
 public final class AntigravityIndex {
+    /// Synthetic background task id used to hold a stopped Antigravity turn while `not_fully_idle == 1`.
+    public static let backgroundTaskId = "antigravity:background"
+
     private struct Cache {
         var dbMtime: Date?
         var walMtime: Date?
@@ -102,9 +116,14 @@ public final class AntigravityIndex {
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 100)
 
-        let sql = "SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries;"
+        let fullSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed FROM conversation_summaries;"
+        let legacySQL = "SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries;"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        var hasStatusCols = true
+        if sqlite3_prepare_v2(db, fullSQL, -1, &stmt, nil) != SQLITE_OK {
+            hasStatusCols = false
+            guard sqlite3_prepare_v2(db, legacySQL, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        }
         defer { sqlite3_finalize(stmt) }
 
         var out: [String: AntigravitySummary] = [:]
@@ -114,9 +133,15 @@ public final class AntigravityIndex {
             guard !id.isEmpty else { continue }
             let rawTitle = sqlite3_column_text(stmt, 1).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
             let rawParent = sqlite3_column_text(stmt, 2).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            let rawStatus = hasStatusCols ? sqlite3_column_text(stmt, 3).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) } : nil
+            let notFullyIdle = hasStatusCols && sqlite3_column_int(stmt, 4) != 0
+            let killed = hasStatusCols && sqlite3_column_int(stmt, 5) != 0
             out[id] = AntigravitySummary(
                 title: (rawTitle?.isEmpty == false) ? rawTitle : nil,
-                parentId: (rawParent?.isEmpty == false) ? rawParent : nil
+                parentId: (rawParent?.isEmpty == false) ? rawParent : nil,
+                status: (rawStatus?.isEmpty == false) ? rawStatus : nil,
+                notFullyIdle: notFullyIdle,
+                killed: killed
             )
         }
         return out

@@ -2317,13 +2317,18 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
             CREATE TABLE conversation_summaries (
                 conversation_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL DEFAULT '',
-                parent_conversation_id TEXT NOT NULL DEFAULT ''
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0
             );
-            INSERT INTO conversation_summaries VALUES ('root-1', 'Apple Golf Card Polish', '');
-            INSERT INTO conversation_summaries VALUES ('sub-1', '', 'root-1');
-            INSERT INTO conversation_summaries VALUES ('sub-2', '', 'sub-1');
-            INSERT INTO conversation_summaries VALUES ('cyc-a', 'A', 'cyc-b');
-            INSERT INTO conversation_summaries VALUES ('cyc-b', 'B', 'cyc-a');
+            INSERT INTO conversation_summaries VALUES ('root-1', 'Apple Golf Card Polish', '', 'CASCADE_RUN_STATUS_IDLE', 1, 0);
+            INSERT INTO conversation_summaries VALUES ('done-1', 'Finished Task', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+            INSERT INTO conversation_summaries VALUES ('killed-1', 'Killed Task', '', 'CASCADE_RUN_STATUS_IDLE', 1, 1);
+            INSERT INTO conversation_summaries VALUES ('sub-1', '', 'root-1', 'CASCADE_RUN_STATUS_RUNNING', 1, 0);
+            INSERT INTO conversation_summaries VALUES ('sub-2', '', 'sub-1', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+            INSERT INTO conversation_summaries VALUES ('cyc-a', 'A', 'cyc-b', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+            INSERT INTO conversation_summaries VALUES ('cyc-b', 'B', 'cyc-a', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
             """
         #expect(sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(db)
@@ -2336,6 +2341,9 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
 
         #expect(AntigravityIndex.dbURL(for: rootSession, home: dir) == dbURL)
         #expect(index.title(for: rootSession, home: dir) == "Apple Golf Card Polish")
+        #expect(index.summary(for: rootSession, home: dir)?.isBackgroundWorking == true)
+        #expect(index.lookup(conversationId: "done-1", in: dbURL)?.isBackgroundWorking == false)
+        #expect(index.lookup(conversationId: "killed-1", in: dbURL)?.isBackgroundWorking == false)
         #expect(index.rootParentId(for: rootSession, home: dir) == nil)
         #expect(index.title(for: subSession, home: dir) == nil)
         #expect(index.rootParentId(for: subSession, home: dir) == "root-1")
@@ -2347,16 +2355,58 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         cliSession.transcriptPath = dir.appendingPathComponent(".gemini/antigravity-cli/brain/c1/transcript.jsonl").path
         #expect(AntigravityIndex.dbURL(for: cliSession, home: dir).path.hasSuffix("/.gemini/antigravity-cli/conversation_summaries.db"))
 
-        // WAL update invalidates cache and surfaces renamed title.
+        // WAL update invalidates cache and surfaces renamed title + cleared not_fully_idle.
         var db2: OpaquePointer?
         #expect(sqlite3_open(dbURL.path, &db2) == SQLITE_OK)
         usleep(10_000)
-        #expect(sqlite3_exec(db2, "UPDATE conversation_summaries SET title = 'Renamed Title' WHERE conversation_id = 'root-1';", nil, nil, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(db2, "UPDATE conversation_summaries SET title = 'Renamed Title', not_fully_idle = 0 WHERE conversation_id = 'root-1';", nil, nil, nil) == SQLITE_OK)
         // Touch WAL mtime to guarantee distinct filesystem timestamp on coarse filesystems.
         let future = Date().addingTimeInterval(2)
         try? FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: dbURL.path + "-wal")
         try? FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: dbURL.path)
         #expect(index.title(for: rootSession, home: dir) == "Renamed Title")
+        #expect(index.summary(for: rootSession, home: dir)?.isBackgroundWorking == false)
         sqlite3_close(db2)
+    }
+
+    @Test func antigravityBackgroundTaskHoldsStopUntilFullyIdle() {
+        let base = Date(timeIntervalSince1970: 2_000_000)
+        func ag(_ event: String, _ extra: [String: JSONValue] = [:], at offset: TimeInterval) -> HookEnvelope {
+            var obj: [String: JSONValue] = ["conversationId": .string("bg-1"), "cwd": .string("/tmp/LY-Analysis")]
+            obj.merge(extra) { $1 }
+            return HookEnvelope(agent: .antigravity, event: event, receivedAt: base.addingTimeInterval(offset),
+                                agentPid: 5094, payload: .object(obj))
+        }
+        var s = SessionState(agent: .antigravity, sessionId: "bg-1", at: base)
+        for env in [
+            ag("PreInvocation", ["lastUserInput": .string("Run CUDA ablation")], at: 1),
+            ag("PreToolUse", ["toolCall": .object(["id": .string("t1"), "name": .string("run_command"),
+                                                   "args": .object(["CommandLine": .string("ssh colab train.py")])])], at: 2),
+            ag("PostToolUse", ["toolCall": .object(["id": .string("t1"), "name": .string("run_command")])], at: 3),
+        ] {
+            for ev in Normalizer.normalize(env) { s = SessionReducer.apply(ev, to: s) }
+        }
+        // Background command is still running (`not_fully_idle = 1`): hold before applying Stop.
+        let beforeStop = s
+        s = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "bg-1", at: base.addingTimeInterval(4),
+                                            kind: .backgroundStart(id: AntigravityIndex.backgroundTaskId)), to: s)
+        for ev in Normalizer.normalize(ag("Stop", at: 4)) { s = SessionReducer.apply(ev, to: s) }
+        #expect(s.status == .running)
+        #expect(s.display == .running)
+        #expect(s.unreadSince == nil)
+        #expect(s.turns.last?.endedAt == base.addingTimeInterval(4))
+        #expect(Alerts.between(beforeStop, s) == nil)
+
+        // Quiet for 15 minutes while language_server (pid 5094) is still alive: not stuck.
+        let check = StuckDetector.evaluate(s, now: base.addingTimeInterval(904), config: StuckConfig(), isAlive: { $0 == 5094 })
+        #expect(check == nil)
+
+        // Once `not_fully_idle` clears to 0, backgroundEnd settles the held turn cleanly to review + done alert.
+        let settled = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "bg-1", at: base.addingTimeInterval(4),
+                                                      kind: .backgroundEnd(id: AntigravityIndex.backgroundTaskId)), to: s)
+        #expect(settled.status == .idle)
+        #expect(settled.display == .review)
+        #expect(settled.unreadSince == base.addingTimeInterval(4))
+        #expect(Alerts.between(s, settled) == .done(nil))
     }
 }

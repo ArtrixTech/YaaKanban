@@ -1,8 +1,22 @@
 # Devlog
 
-## feat(antigravity): real titles, subagent folding, uniform Settings grid
+## fix(antigravity): hold background tasks and fix notification focus
 
 `PENDING` | 2026-11-28
+
+- **Changes**:
+  - **Antigravity background-task wait tracking**: Extended `AntigravitySummary` / `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) to read `status`, `not_fully_idle`, and `killed` from `conversation_summaries.db` (with 3-column legacy schema fallback) and expose `isBackgroundWorking` (`!killed && notFullyIdle`) and `backgroundTaskId`. Updated `AppModel` (`Sources/YaaKanban/AppModel.swift`) to hold Antigravity `.turnEnd` turns via `backgroundTasks` whenever `not_fully_idle == 1` (preventing premature `.idle` / `待验收` / "Done" notifications while waiting on background commands, subagents, or timers, and avoiding false 5-min stuck alerts via `StuckDetector.heldByLiveAgent`), schedule fast 0.7 s / 2.0 s settle rechecks for normal-turn DB flush lag, settle/revive cleanly on `start()` / `scan()`, and scope `claudeBackgroundAgents` / `forgetBackgroundTasks()` strictly to `.claudeCode`.
+  - **Notification-click activation for Antigravity**: Updated `Notifier.userNotificationCenter(_:didReceive:withCompletionHandler:)` (`Sources/YaaKanban/Notifier.swift`) to invoke `onAction` / `onNewAgentAction` on the main queue before calling `done()`, preserving NotificationCenter's activation context. Added `TerminalJumper.activateAntigravity(_:)` (`Sources/YaaKanban/TerminalJumper.swift`) combining `unhide()`, `bringForward()`, LaunchServices `NSWorkspace.openApplication` (`activates = true`, handling hidden apps, closed-window Electron tray state, cross-Space switching, and macOS 14+ cooperative activation), launch fallback when `antigravityRunningApp` is nil, and `kAXFrontmostAttribute` in `AntigravityAdapter.raise`.
+  - Added regression tests in `Tests/YaaCoreTests/ReducerTests.swift` and updated `docs/spec.md` and `CHANGELOG.md`.
+- **Reason**: Antigravity fires its `Stop` hook when an agent ends its planner turn to wait reactively on a background command (e.g. `b3ee618e` waiting on `task-360`/`task-365` in `LY-Analysis`), while keeping `not_fully_idle = 1` in `conversation_summaries.db`, causing YaaKanban to prematurely mark still-running sessions as finished. Separately, clicking a macOS notification banner called `done()` before dispatching `jump`, and `bringForward()` alone could fail to raise Antigravity when hidden, on another Space, in tray mode, or racing NotificationCenter focus.
+- **User feedback**: Reported `antigravity:b3ee618e-a16d-4376-bc3b-d584a00f8c91` still waiting on background commands while shown as finished in YaaKanban; also reported clicking macOS notification banners sometimes failed to bring up the Antigravity app.
+- **Process**: Verified live `conversation_summaries.db`, `transcript.jsonl`, and Antigravity `main.js` (`OF(a)` / `isBackgroundWorking` driven by `notFullyIdle`). Verified `make build` (0 new warnings), `make test` (295 tests / 49 suites), `make l10n` (523 keys / 0 problems across 9 locales), `make install`, and checked live `history.sqlite` against `conversation_summaries.db` confirming `not_fully_idle = 1` idle-turn sessions (`fc8b1995`, etc.) now stay `running` with `backgroundTasks = ["antigravity:background"]` while `not_fully_idle = 0` (`99e24d52`) settles cleanly to `idle` / `待验收`.
+- **Result**: Local `YaaKanban.app` rebuilt, signed, installed, and verified live on running Antigravity sessions.
+- **Notes**: `isBackgroundWorking` tracks Antigravity's own `not_fully_idle` column (so non-daemon background tasks, running subagents, workflows, and timers keep the session running, while daemons / killed / truly finished sessions clear `not_fully_idle` to `0`).
+
+## feat(antigravity): real titles, subagent folding, uniform Settings grid
+
+`e872a02` | 2026-11-28
 
 - **Changes**:
   - **Antigravity real titles & subagent folding**: Added read-only, DB+WAL mtime-cached `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) querying `~/.gemini/antigravity*/conversation_summaries.db` for real conversation titles (`title`) and subagent parent links (`parent_conversation_id`, walking up to the root conversation). Wired into `AppModel` (`start`, `ingest`, `scan`, `linkParent`, `jump`) so Antigravity cards display real conversation titles instead of the first user prompt, subagents fold cleanly under their parent (removing phantom unjumpable subagent cards), and jumping always targets the root conversation.

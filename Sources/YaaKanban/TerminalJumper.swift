@@ -23,20 +23,31 @@ struct TerminalJumper {
             explainAccessibility { jump(to: s, antigravityTarget: antigravityTarget) }
             return .activated("")
         }
-        if s.isAntigravityApp, let app = Self.antigravityRunningApp(for: s) {
-            if Self.isEditor(app) {
-                app.activate()
-                EditorWindows.raise(pid: app.processIdentifier, project: s.projectName, agentsFirst: false)
-            } else {
-                app.bringForward()
-                if AXIsProcessTrusted() {
-                    let targetId = antigravityTarget?.id ?? s.sessionId
-                    let targetTitle = antigravityTarget?.title ?? s.peek?.title
+        if s.isAntigravityApp {
+            let targetId = antigravityTarget?.id ?? s.sessionId
+            let targetTitle = antigravityTarget?.title ?? s.peek?.title
+            if let app = Self.antigravityRunningApp(for: s) {
+                Self.activateAntigravity(app)
+                if Self.isEditor(app) {
+                    EditorWindows.raise(pid: app.processIdentifier, project: s.projectName, agentsFirst: false)
+                } else if AXIsProcessTrusted() {
                     AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
                                        conversationTitle: targetTitle, project: s.projectName).selectConversation()
                 }
+                return .activated(app.localizedName ?? "Antigravity")
             }
-            return .activated(app.localizedName ?? "Antigravity")
+            if let appURL = Self.antigravityAppURL(for: s) {
+                let project = s.projectName
+                let isIDE = Self.antigravityBundleId(for: s) == Self.antigravityIDEBundleId
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, _ in
+                    guard let app, !isIDE, AXIsProcessTrusted() else { return }
+                    AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
+                                       conversationTitle: targetTitle, project: project, attempts: 16).selectConversation()
+                }
+                return .activated("Antigravity")
+            }
         }
         if let t = s.terminal, t.isWave, let wave = NSRunningApplication.runningApplications(withBundleIdentifier: Self.waveBundleId).first {
             let tabs = settings.waveTabSwitching && t.waveTabId != nil && AXIsProcessTrusted()
@@ -96,22 +107,21 @@ struct TerminalJumper {
             let targetId = antigravityTarget?.id ?? s.sessionId
             let targetTitle = antigravityTarget?.title ?? s.peek?.title
             if let app = Self.antigravityRunningApp(for: s) {
+                Self.activateAntigravity(app)
                 if Self.isEditor(app) {
-                    app.activate()
                     EditorWindows.raise(pid: app.processIdentifier, project: s.projectName, agentsFirst: false)
-                } else {
-                    app.bringForward()
-                    if AXIsProcessTrusted() {
-                        AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
-                                           conversationTitle: targetTitle, project: s.projectName).selectConversation()
-                    }
+                } else if AXIsProcessTrusted() {
+                    AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
+                                       conversationTitle: targetTitle, project: s.projectName).selectConversation()
                 }
                 return .activated(app.localizedName ?? "Antigravity")
             }
             if let appURL = Self.antigravityAppURL(for: s) {
                 let project = s.projectName
                 let isIDE = Self.antigravityBundleId(for: s) == Self.antigravityIDEBundleId
-                NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration()) { app, _ in
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, _ in
                     guard let app, !isIDE, AXIsProcessTrusted() else { return }
                     AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
                                        conversationTitle: targetTitle, project: project, attempts: 16).selectConversation()
@@ -261,11 +271,25 @@ struct TerminalJumper {
         return s.transcriptPath?.contains("/.gemini/antigravity-ide/") == true ? antigravityIDEBundleId : antigravityBundleId
     }
 
+    /// Reliably raises Antigravity even from a NotificationCenter click, hidden app (`⌘H`),
+    /// another Space, or closed-window tray state: LaunchServices `openApplication` triggers
+    /// Electron's reopen/activate path and hands focus cleanly under macOS 14+ cooperative activation.
+    static func activateAntigravity(_ app: NSRunningApplication) {
+        if app.isHidden { app.unhide() }
+        app.bringForward()
+        if let bundleURL = app.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg)
+        }
+    }
+
     static func antigravityRunningApp(for s: SessionState) -> NSRunningApplication? {
         guard let primary = antigravityBundleId(for: s) else { return nil }
         let fallback = primary == antigravityIDEBundleId ? antigravityBundleId : antigravityIDEBundleId
         return NSRunningApplication.runningApplications(withBundleIdentifier: primary).first
             ?? NSRunningApplication.runningApplications(withBundleIdentifier: fallback).first
+            ?? NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier?.hasPrefix(antigravityBundleId) == true && $0.activationPolicy == .regular }
     }
 
     static func antigravityAppURL(for s: SessionState) -> URL? {
@@ -669,7 +693,7 @@ struct AntigravityAdapter: Sendable {
             if let title, !title.isEmpty {
                 let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
                 if let w = windows.first(where: { Self.windowShowsTitle($0, title: title) }) {
-                    Self.raise(w)
+                    Self.raise(w, in: app)
                     return
                 }
             }
@@ -682,7 +706,7 @@ struct AntigravityAdapter: Sendable {
                 var sawConvoLinks = false
                 for w in windows {
                     if let link = Self.findConversationLink(in: w, id: id, sawConversationLinks: &sawConvoLinks) {
-                        Self.raise(w)
+                        Self.raise(w, in: app)
                         AXUIElementPerformAction(link, "AXScrollToVisible" as CFString)
                         usleep(30_000)
                         if AXUIElementPerformAction(link, kAXPressAction as CFString) == .success {
@@ -700,12 +724,13 @@ struct AntigravityAdapter: Sendable {
                 return
             }
 
-            // Final fallback: raise a window matching the project name.
-            if let project {
-                let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
-                if let w = windows.first(where: { (Self.attr($0, kAXTitleAttribute) as? String)?.localizedCaseInsensitiveContains(project) == true }) {
-                    Self.raise(w)
-                }
+            // Final fallback: raise a window matching the project name, or the first window.
+            let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+            if let project,
+               let w = windows.first(where: { (Self.attr($0, kAXTitleAttribute) as? String)?.localizedCaseInsensitiveContains(project) == true }) {
+                Self.raise(w, in: app)
+            } else if let w = windows.first {
+                Self.raise(w, in: app)
             }
         }
     }
@@ -723,7 +748,8 @@ struct AntigravityAdapter: Sendable {
         return lower == needle || lower.hasPrefix(needle + " - ")
     }
 
-    private static func raise(_ w: AXUIElement) {
+    private static func raise(_ w: AXUIElement, in app: AXUIElement) {
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         AXUIElementPerformAction(w, kAXRaiseAction as CFString)
         AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
@@ -799,7 +825,7 @@ struct AntigravityAdapter: Sendable {
         // Ensure a window is raised before sending ⌘K.
         let windows = (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
         guard let window = windows.first else { return false }
-        raise(window)
+        raise(window, in: app)
 
         // Open Antigravity's conversation picker via ⌘K (kVK_ANSI_K = 0x28).
         postKey(0x28, flags: .maskCommand, to: pid)

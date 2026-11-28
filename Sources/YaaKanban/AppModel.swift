@@ -295,7 +295,7 @@ final class AppModel {
         } catch {
             serverError = "History unavailable: \(error)"
         }
-        syncAllAntigravityMetadata()
+        syncAllAntigravityMetadata(alert: false)
         beginActivity()
         // Sessions that were live when the app quit may have ended meanwhile.
         tick()
@@ -756,9 +756,45 @@ final class AppModel {
         }
         var key: String?
         for ev in Normalizer.normalize(env) {
-            if case .backgroundStart = ev.kind, !settings.claudeBackgroundAgents { continue }
-            key = update(SessionState.key(ev.agent, ev.sessionId, customAgentId: ev.customAgentId), alert: alert) { old in
-                var s = SessionReducer.apply(ev, to: old)
+            if case .backgroundStart = ev.kind, ev.agent == .claudeCode, !settings.claudeBackgroundAgents { continue }
+            let sessionKey = SessionState.key(ev.agent, ev.sessionId, customAgentId: ev.customAgentId)
+            var scheduleAntigravityRecheck = false
+            key = update(sessionKey, alert: alert) { old in
+                var base = old
+                if ev.agent == .antigravity {
+                    // Antigravity fires `Stop` when a turn pauses to wait for background commands,
+                    // subagents, workflows, or timers, while keeping `not_fully_idle = 1` in
+                    // `conversation_summaries.db`. Hold the turn as running until `not_fully_idle` clears.
+                    var probe = old ?? SessionState(agent: .antigravity, sessionId: ev.sessionId, at: ev.at)
+                    if probe.transcriptPath == nil { probe.transcriptPath = ev.transcriptPath }
+                    if let summary = antigravityIndex.summary(for: probe) {
+                        switch ev.kind {
+                        case .turnEnd:
+                            if summary.isBackgroundWorking {
+                                var s0 = old ?? probe
+                                if !(s0.backgroundTasks ?? []).contains(AntigravityIndex.backgroundTaskId) {
+                                    s0.backgroundTasks = (s0.backgroundTasks ?? []) + [AntigravityIndex.backgroundTaskId]
+                                }
+                                base = s0
+                                scheduleAntigravityRecheck = true
+                            } else if var s0 = old, s0.backgroundTasks?.contains(AntigravityIndex.backgroundTaskId) == true {
+                                s0.backgroundTasks?.removeAll { $0 == AntigravityIndex.backgroundTaskId }
+                                if s0.backgroundTasks?.isEmpty == true { s0.backgroundTasks = nil }
+                                base = s0
+                            }
+                        case .interrupted:
+                            if !summary.isBackgroundWorking, var s0 = old,
+                               s0.backgroundTasks?.contains(AntigravityIndex.backgroundTaskId) == true {
+                                s0.backgroundTasks?.removeAll { $0 == AntigravityIndex.backgroundTaskId }
+                                if s0.backgroundTasks?.isEmpty == true { s0.backgroundTasks = nil }
+                                base = s0
+                            }
+                        default:
+                            break
+                        }
+                    }
+                }
+                var s = SessionReducer.apply(ev, to: base)
                 // Another agent started it as a tool: it works for that one, from its first turn on.
                 if s.parentId == nil, old?.turns.isEmpty ?? true, let pids = env.ancestorPids {
                     s.parentId = CallerLink.caller(of: s, ancestors: pids, among: sessions.values)
@@ -775,6 +811,15 @@ final class AppModel {
                 }
                 if env.calledByAgent == true { s.calledByAgent = true }
                 return s
+            }
+            if scheduleAntigravityRecheck {
+                // If `Stop` raced `conversation_summaries.db` flipping `not_fully_idle` to 0 on a
+                // normal turn, recheck quickly so the card settles without waiting for the 5 s scan.
+                for delay in [0.7, 2.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.syncAntigravityBackground(for: sessionKey, alert: alert)
+                    }
+                }
             }
         }
         if let key { linkParent(key) }
@@ -940,7 +985,7 @@ final class AppModel {
             update(k, alert: sessions[k].map { !$0.hooked } ?? false) { SessionReducer.apply(ev, to: $0) }
         }
         for s in sessions.values where s.parentId == nil && s.status != .ended { linkParent(s.id) }
-        syncAllAntigravityMetadata()
+        syncAllAntigravityMetadata(alert: true)
         dropUnlistedTasks()
         // Titles for every live session; for unhooked ones also the latest prompt and reply.
         var transcripts: [(key: String, url: URL, at: Date)] = []
@@ -1300,9 +1345,9 @@ final class AppModel {
         }
     }
 
-    /// Refreshes real conversation titles and subagent parent links for Antigravity sessions from
-    /// Antigravity's local `conversation_summaries.db` (cached by DB + WAL mtime).
-    private func syncAllAntigravityMetadata() {
+    /// Refreshes real conversation titles, subagent parent links, and background-work state for
+    /// Antigravity sessions from `conversation_summaries.db` (cached by DB + WAL mtime).
+    private func syncAllAntigravityMetadata(alert: Bool) {
         for key in Array(sessions.keys) {
             guard let s = sessions[key], s.agent == .antigravity else { continue }
             if s.parentId == nil { linkParent(key) }
@@ -1310,6 +1355,29 @@ final class AppModel {
                 var peek = s.peek ?? TranscriptPeek()
                 peek.title = t
                 setPeek(key, peek)
+            }
+            syncAntigravityBackground(for: key, alert: alert)
+        }
+    }
+
+    /// Reconciles an Antigravity session's held background-work state against `conversation_summaries.db`.
+    private func syncAntigravityBackground(for key: String, alert: Bool) {
+        guard let s = sessions[key], s.agent == .antigravity,
+              let summary = antigravityIndex.summary(for: s) else { return }
+        let waiting = s.backgroundTasks?.contains(AntigravityIndex.backgroundTaskId) == true
+        if waiting, !summary.isBackgroundWorking {
+            let e = AgentEvent(agent: .antigravity, sessionId: s.sessionId, at: s.lastEventAt,
+                               kind: .backgroundEnd(id: AntigravityIndex.backgroundTaskId))
+            update(key, alert: alert) { SessionReducer.apply(e, to: $0) }
+        } else if !waiting, summary.isBackgroundWorking, s.status == .idle, s.dismissedAt == nil,
+                  s.agentPid.map(ProcessUtil.isAlive) == true {
+            update(key, alert: false) { cur in
+                guard var cur, cur.status == .idle, cur.dismissedAt == nil else { return nil }
+                cur.backgroundTasks = (cur.backgroundTasks ?? []) + [AntigravityIndex.backgroundTaskId]
+                cur.status = .running
+                cur.unreadSince = nil
+                cur.stuckReason = nil
+                return cur
             }
         }
     }
@@ -1326,10 +1394,10 @@ final class AppModel {
 
     // MARK: User actions
 
-    /// Turning background-agent tracking off forgets the agents still out; the stuck check then
+    /// Turning background-agent tracking off forgets Claude's agents still out; the stuck check then
     /// finishes sessions with nothing after their stopped turn (others go stuck on silence).
     func forgetBackgroundTasks() {
-        for key in sessions.keys where sessions[key]?.backgroundTasks != nil {
+        for key in sessions.keys where sessions[key]?.agent == .claudeCode && sessions[key]?.backgroundTasks != nil {
             update(key, alert: false) { s in
                 guard var s else { return nil }
                 s.backgroundTasks = nil
