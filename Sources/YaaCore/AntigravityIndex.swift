@@ -116,13 +116,18 @@ public final class AntigravityIndex {
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 100)
 
-        let fullSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed FROM conversation_summaries;"
+        let fullSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed, raw_summary FROM conversation_summaries;"
+        let statusSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed FROM conversation_summaries;"
         let legacySQL = "SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries;"
         var stmt: OpaquePointer?
         var hasStatusCols = true
+        var hasRawSummary = true
         if sqlite3_prepare_v2(db, fullSQL, -1, &stmt, nil) != SQLITE_OK {
-            hasStatusCols = false
-            guard sqlite3_prepare_v2(db, legacySQL, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+            hasRawSummary = false
+            if sqlite3_prepare_v2(db, statusSQL, -1, &stmt, nil) != SQLITE_OK {
+                hasStatusCols = false
+                guard sqlite3_prepare_v2(db, legacySQL, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+            }
         }
         defer { sqlite3_finalize(stmt) }
 
@@ -136,14 +141,163 @@ public final class AntigravityIndex {
             let rawStatus = hasStatusCols ? sqlite3_column_text(stmt, 3).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) } : nil
             let notFullyIdle = hasStatusCols && sqlite3_column_int(stmt, 4) != 0
             let killed = hasStatusCols && sqlite3_column_int(stmt, 5) != 0
+
+            var rawMeta = RawSummaryMeta()
+            if hasRawSummary, let blob = sqlite3_column_blob(stmt, 6) {
+                let len = Int(sqlite3_column_bytes(stmt, 6))
+                if len > 0 {
+                    rawMeta = parseRawSummary(Data(bytes: blob, count: len))
+                }
+            }
+
+            func validParent(_ candidate: String?) -> String? {
+                guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty, trimmed != id else { return nil }
+                return trimmed
+            }
+
+            let parentId = validParent(rawParent)
+                ?? validParent(rawMeta.parentConversationId)
+                ?? validParent(rawMeta.toolParentConversationId)
+                ?? validParent(rawMeta.sourceConversationId)
+                ?? validParent(rawMeta.sourceRootConversationId)
+                ?? validParent(rawMeta.rootConversationId)
+
+            let title: String?
+            if let rawTitle, !rawTitle.isEmpty {
+                title = rawTitle
+            } else if parentId != nil {
+                // Spawned subagents and workflow workers leave the SQLite `title` column empty
+                // while carrying their role (`subagent_spec.role`) or task label
+                // (`source_metadata.tool.title`) inside `raw_summary`.
+                let fallbackType = rawMeta.subagentType.flatMap { $0 == "self" ? nil : $0 }
+                title = rawMeta.toolTitle ?? rawMeta.subagentRole ?? fallbackType
+            } else {
+                title = nil
+            }
+
             out[id] = AntigravitySummary(
-                title: (rawTitle?.isEmpty == false) ? rawTitle : nil,
-                parentId: (rawParent?.isEmpty == false) ? rawParent : nil,
+                title: title,
+                parentId: parentId,
                 status: (rawStatus?.isEmpty == false) ? rawStatus : nil,
                 notFullyIdle: notFullyIdle,
                 killed: killed
             )
         }
         return out
+    }
+
+    /// Subset of `CascadeTrajectorySummary.trajectory_metadata` (`field 17`, `CortexTrajectoryMetadata`)
+    /// needed to link child conversations (including `run_workflow` workers whose SQLite
+    /// `parent_conversation_id` column stays empty) and label folded subagent rows.
+    struct RawSummaryMeta: Equatable {
+        var parentConversationId: String?
+        var rootConversationId: String?
+        var toolParentConversationId: String?
+        var toolTitle: String?
+        var sourceConversationId: String?
+        var sourceRootConversationId: String?
+        var subagentType: String?
+        var subagentRole: String?
+    }
+
+    static func parseRawSummary(_ data: Data) -> RawSummaryMeta {
+        var meta = RawSummaryMeta()
+        parseMessage(data[...]) { field, wire, slice in
+            // CascadeTrajectorySummary.trajectory_metadata = field 17 (length-delimited message)
+            guard field == 17, wire == 2 else { return }
+            parseTrajectoryMetadata(slice, into: &meta)
+        }
+        return meta
+    }
+
+    private static func parseTrajectoryMetadata(_ data: Data.SubSequence, into meta: inout RawSummaryMeta) {
+        parseMessage(data) { field, wire, slice in
+            guard wire == 2 else { return }
+            switch field {
+            case 5: // parent_conversation_id
+                if let s = nonEmptyUTF8(slice) { meta.parentConversationId = s }
+            case 6: // root_conversation_id
+                if let s = nonEmptyUTF8(slice) { meta.rootConversationId = s }
+            case 8: // subagent_spec (SubagentSpec)
+                parseMessage(slice) { subField, subWire, subSlice in
+                    guard subWire == 2 else { return }
+                    if subField == 1, let s = nonEmptyUTF8(subSlice) { meta.subagentType = s }
+                    else if subField == 2, let s = nonEmptyUTF8(subSlice) { meta.subagentRole = s }
+                }
+            case 12: // source_metadata (SourceMetadata)
+                parseMessage(slice) { srcField, srcWire, srcSlice in
+                    guard srcWire == 2 else { return }
+                    switch srcField {
+                    case 1: // tool (ToolSourceMetadata)
+                        parseMessage(srcSlice) { toolField, toolWire, toolSlice in
+                            guard toolWire == 2 else { return }
+                            if toolField == 1, let s = nonEmptyUTF8(toolSlice) { meta.toolParentConversationId = s }
+                            else if toolField == 4, let s = nonEmptyUTF8(toolSlice) { meta.toolTitle = s }
+                        }
+                    case 4: // conversation_id
+                        if let s = nonEmptyUTF8(srcSlice) { meta.sourceConversationId = s }
+                    case 6: // root_conversation_id
+                        if let s = nonEmptyUTF8(srcSlice) { meta.sourceRootConversationId = s }
+                    default:
+                        break
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private static func nonEmptyUTF8(_ data: Data.SubSequence) -> String? {
+        guard let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !s.isEmpty else { return nil }
+        return s
+    }
+
+    /// Minimal bounds-checked protobuf wire iterator; stops cleanly on any malformed input.
+    private static func parseMessage(_ data: Data.SubSequence, visit: (UInt64, UInt8, Data.SubSequence) -> Void) {
+        var i = data.startIndex
+        let end = data.endIndex
+        while i < end {
+            guard let tag = readVarint(data, &i) else { return }
+            let field = tag >> 3
+            let wire = UInt8(tag & 0x7)
+            guard field > 0 else { return }
+            switch wire {
+            case 0: // varint
+                guard readVarint(data, &i) != nil else { return }
+            case 1: // 64-bit fixed
+                guard end - i >= 8 else { return }
+                i += 8
+            case 2: // length-delimited
+                guard let lenU64 = readVarint(data, &i),
+                      lenU64 <= UInt64(end - i) else { return }
+                let next = i + Int(lenU64)
+                visit(field, wire, data[i..<next])
+                i = next
+            case 5: // 32-bit fixed
+                guard end - i >= 4 else { return }
+                i += 4
+            default:
+                return
+            }
+        }
+    }
+
+    private static func readVarint(_ data: Data.SubSequence, _ i: inout Data.Index) -> UInt64? {
+        var value: UInt64 = 0
+        var shift: UInt64 = 0
+        let end = data.endIndex
+        while i < end {
+            let b = data[i]
+            i += 1
+            if shift == 63 && b > 1 { return nil }
+            value |= UInt64(b & 0x7F) << shift
+            if (b & 0x80) == 0 { return value }
+            shift += 7
+            if shift >= 64 { return nil }
+        }
+        return nil
     }
 }

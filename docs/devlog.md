@@ -1,8 +1,22 @@
 # Devlog
 
-## fix(antigravity): hold background tasks and fix notification focus
+## fix(antigravity): fold workflow workers and label subagents
 
 `PENDING` | 2026-11-28
+
+- **Changes**:
+  - Extended `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) to read `conversation_summaries.raw_summary` (keeping 6-column and 3-column schema fallbacks) with a minimal bounds-checked protobuf wire reader over `CascadeTrajectorySummary.trajectory_metadata` (field 17, `CortexTrajectoryMetadata`): resolves child parent IDs from `parent_conversation_id` (f5), `source_metadata.tool.conversation_id` (f12.f1.f1), `source_metadata.conversation_id` / `root_conversation_id` (f12.f4 / f12.f6), and non-self `root_conversation_id` (f6), and extracts concise subagent/worker labels from `source_metadata.tool.title` (f12.f1.f4), `subagent_spec.role` (f8.f2), or non-`self` `subagent_spec.type_name` (f8.f1) when SQLite `title` is empty.
+  - Updated `AppModel.linkParent(_:)` (`Sources/YaaKanban/AppModel.swift`) not to cache negative Antigravity lookups in `linkChecked` (since `AntigravityIndex` is already an mtime-cached O(1) dictionary lookup), preventing missed links if a row's metadata lands after initial insertion.
+  - Added regression test `antigravityRawSummaryLinksWorkflowWorkersAndSubagentRoles` in `Tests/YaaCoreTests/ReducerTests.swift` and updated `docs/spec.md` and `CHANGELOG.md`.
+- **Reason**: Antigravity's `run_workflow` spawns worker conversations whose SQLite `parent_conversation_id` column stays empty (`nesting_depth = 0`) while storing the parent/root conversation UUID and worker task title inside `raw_summary` (`trajectory_metadata.root_conversation_id` and `trajectory_metadata.source_metadata.tool`), causing workflow workers (`Task ID: B1/B3/B4/B5/B8`) to appear as standalone top-level cards on the board instead of folding under their parent conversation.
+- **User feedback**: Screenshot showing five standalone `Task ID: B5/B8/B4/B1/B3` cards in `LY-Analysis` with note "这堆应该是subagent。".
+- **Process**: Verified exact protobuf descriptors (`CascadeTrajectorySummary`, `CortexTrajectoryMetadata`, `SourceMetadata`, `ToolSourceMetadata`, `SubagentSpec`) from Antigravity's `language_server` and audited every row of live `conversation_summaries.db` (confirming `f17.f6 != conversation_id` matches all 15 `invoke_subagent` children and all 5 `run_workflow` workers with zero false positives across top-level conversations). Verified `make build` (0 new warnings), `make test` (296 tests / 49 suites), `make l10n` (523 keys / 0 problems across 9 locales), `make install`, and inspected live `history.sqlite` confirming all 6 `run_workflow` workers (`B1`–`B5`, `B8`) and all `invoke_subagent` children now link to their parent conversation with clean role/task labels.
+- **Result**: Local `YaaKanban.app` rebuilt, signed, installed, and live-verified; workflow workers and subagents fold cleanly under their parent card with concise labels.
+- **Notes**: Top-level conversations set `trajectory_metadata.root_conversation_id == conversation_id` (or omit it), so self-references are filtered out; `fork_parent_conversation_id` (outer field 24) is deliberately ignored so manual user forks remain standalone conversations.
+
+## fix(antigravity): hold background tasks and fix notification focus
+
+`83fc6b6` | 2026-11-28
 
 - **Changes**:
   - **Antigravity background-task wait tracking**: Extended `AntigravitySummary` / `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) to read `status`, `not_fully_idle`, and `killed` from `conversation_summaries.db` (with 3-column legacy schema fallback) and expose `isBackgroundWorking` (`!killed && notFullyIdle`) and `backgroundTaskId`. Updated `AppModel` (`Sources/YaaKanban/AppModel.swift`) to hold Antigravity `.turnEnd` turns via `backgroundTasks` whenever `not_fully_idle == 1` (preventing premature `.idle` / `待验收` / "Done" notifications while waiting on background commands, subagents, or timers, and avoiding false 5-min stuck alerts via `StuckDetector.heldByLiveAgent`), schedule fast 0.7 s / 2.0 s settle rechecks for normal-turn DB flush lag, settle/revive cleanly on `start()` / `scan()`, and scope `claudeBackgroundAgents` / `forgetBackgroundTasks()` strictly to `.claudeCode`.

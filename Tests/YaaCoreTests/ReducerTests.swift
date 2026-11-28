@@ -2409,4 +2409,108 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(settled.unreadSince == base.addingTimeInterval(4))
         #expect(Alerts.between(s, settled) == .done(nil))
     }
+
+    @Test func antigravityRawSummaryLinksWorkflowWorkersAndSubagentRoles() throws {
+        func pbVarint(_ v: UInt64) -> Data {
+            var x = v
+            var out = Data()
+            repeat {
+                var byte = UInt8(x & 0x7F)
+                x >>= 7
+                if x != 0 { byte |= 0x80 }
+                out.append(byte)
+            } while x != 0
+            return out
+        }
+        func pbBytes(_ field: UInt64, _ payload: Data) -> Data {
+            pbVarint((field << 3) | 2) + pbVarint(UInt64(payload.count)) + payload
+        }
+        func pbString(_ field: UInt64, _ s: String) -> Data { pbBytes(field, Data(s.utf8)) }
+        func pbInt(_ field: UInt64, _ v: UInt64) -> Data { pbVarint((field << 3) | 0) + pbVarint(v) }
+
+        // Top-level conversation whose trajectory_metadata.root_conversation_id equals its own id.
+        let rootRaw = pbString(1, "Golf Club Usability And Training Analysis")
+            + pbBytes(17, pbString(6, "root-wf"))
+
+        // run_workflow worker: SQLite parent_conversation_id is empty, while raw_summary carries
+        // trajectory_metadata.root_conversation_id (f6) and source_metadata.tool (f12.f1).
+        let toolSource = pbString(1, "root-wf") + pbInt(2, 361) + pbString(4, "B3 Roboflow BoxPrompt Prep")
+        let sourceMeta = pbBytes(1, toolSource) + pbInt(3, 1)
+        let workerRaw = pbString(1, "Task ID: B3 — Build Box-Prompted SAM3 script")
+            + pbBytes(17, pbString(6, "root-wf") + pbBytes(12, sourceMeta))
+
+        // invoke_subagent child: SQLite parent_conversation_id set, role in subagent_spec (f17.f8.f2).
+        let subSpec = pbString(1, "self") + pbString(2, "iOS Club Runtime Engineer")
+        let subRaw = pbBytes(17, pbString(5, "root-wf") + pbString(6, "root-wf") + pbBytes(8, subSpec))
+
+        // Root-only child (no source_metadata, no SQLite parent_conversation_id, non-self root_conversation_id).
+        let rootOnlyRaw = pbBytes(17, pbString(6, "root-wf") + pbBytes(8, pbString(1, "research")))
+
+        // Malformed / truncated protobuf blob must fail safely without crashing.
+        let brokenRaw = Data([0x8A, 0x01, 0xFF, 0xFF, 0x01])
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-wf-\(UUID().uuidString)")
+        let agDir = dir.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let ddl = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );
+            """
+        #expect(sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK)
+
+        func insert(_ id: String, title: String, parent: String, raw: Data) {
+            var stmt: OpaquePointer?
+            let sql = "INSERT INTO conversation_summaries VALUES (?, ?, ?, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, ?);"
+            #expect(sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK)
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(stmt, 1, id, -1, transient)
+            sqlite3_bind_text(stmt, 2, title, -1, transient)
+            sqlite3_bind_text(stmt, 3, parent, -1, transient)
+            _ = raw.withUnsafeBytes { buf in
+                sqlite3_bind_blob(stmt, 4, buf.baseAddress, Int32(buf.count), transient)
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+            sqlite3_finalize(stmt)
+        }
+
+        insert("root-wf", title: "Golf Club Usability And Training Analysis", parent: "", raw: rootRaw)
+        insert("wf-b3", title: "", parent: "", raw: workerRaw)
+        insert("sub-ios", title: "", parent: "root-wf", raw: subRaw)
+        insert("sub-res", title: "", parent: "", raw: rootOnlyRaw)
+        insert("broken", title: "Still Readable", parent: "", raw: brokenRaw)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+        // Top-level conversation with self-referential root_conversation_id stays top-level.
+        #expect(index.rootParentId(of: "root-wf", in: dbURL) == nil)
+        #expect(index.lookup(conversationId: "root-wf", in: dbURL)?.title == "Golf Club Usability And Training Analysis")
+
+        // run_workflow worker folds under root-wf and picks up its concise tool title.
+        #expect(index.rootParentId(of: "wf-b3", in: dbURL) == "root-wf")
+        #expect(index.lookup(conversationId: "wf-b3", in: dbURL)?.title == "B3 Roboflow BoxPrompt Prep")
+
+        // invoke_subagent child keeps parent link and picks up its subagent_spec role.
+        #expect(index.rootParentId(of: "sub-ios", in: dbURL) == "root-wf")
+        #expect(index.lookup(conversationId: "sub-ios", in: dbURL)?.title == "iOS Club Runtime Engineer")
+
+        // Non-self root_conversation_id links even without source_metadata; non-"self" type becomes fallback title.
+        #expect(index.rootParentId(of: "sub-res", in: dbURL) == "root-wf")
+        #expect(index.lookup(conversationId: "sub-res", in: dbURL)?.title == "research")
+
+        // Truncated raw_summary does not crash or corrupt SQLite columns.
+        #expect(index.rootParentId(of: "broken", in: dbURL) == nil)
+        #expect(index.lookup(conversationId: "broken", in: dbURL)?.title == "Still Readable")
+    }
 }

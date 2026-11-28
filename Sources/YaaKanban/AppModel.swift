@@ -1330,9 +1330,9 @@ final class AppModel {
                 return s
             }
         case .antigravity:
-            // Not written to conversation_summaries.db yet: retry on the next event or scan.
-            guard antigravityIndex.summary(for: s) != nil else { return }
-            linkChecked.insert(key)
+            // O(1) lookup against the mtime-cached `conversation_summaries.db` index; don't cache
+            // negative results in `linkChecked` so a row whose metadata lands after its initial
+            // insert still links on the next event or scan.
             guard let root = antigravityIndex.rootParentId(for: s), root != s.sessionId else { return }
             let pk = SessionState.key(.antigravity, root)
             update(key, alert: false) { s in
