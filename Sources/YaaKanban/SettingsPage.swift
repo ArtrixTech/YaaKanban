@@ -84,6 +84,25 @@ extension SettingsView {
                 // Only agents found on this Mac (or with our hooks still in place) are listed.
                 let found = Integrations.all.map { ($0, $0.status(home: Paths.home(), yaak: Self.yaak)) }
                     .filter { $0.1 != .notDetected }
+                let stats = builtInAgentStats
+                let needingApproval = found.filter { $0.1 == .needsAuthorization }
+                if !needingApproval.isEmpty {
+                    GroupCard {
+                        ForEach(needingApproval, id: \.0.agent) { i, status in
+                            VStack(alignment: .leading, spacing: Space.m) {
+                                HStack(spacing: Space.m) {
+                                    LogoTile(agent: i.agent, size: 28)
+                                    Text(i.agent.displayName).font(.ui(.body, .medium))
+                                    Spacer(minLength: Space.s)
+                                    StatusBadge(status: status)
+                                }
+                                AuthorizationSteps(integration: i).padding(.leading, 28 + Space.m)
+                            }
+                            .padding(Row.padding)
+                        }
+                    }
+                    .id(refresh)
+                }
                 if found.isEmpty {
                     GroupCard {
                         Text("No supported agents found. Install one, then reopen Settings.")
@@ -93,7 +112,7 @@ extension SettingsView {
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: Space.l, alignment: .top)], spacing: Space.l) {
                         ForEach(found, id: \.0.agent) { i, status in
-                            AgentCard(integration: i, status: status) { apply(i, install: $0) }
+                            AgentCard(integration: i, status: status, stats: stats[i.agent] ?? .init()) { apply(i, install: $0) }
                         }
                     }
                     .id(refresh)
@@ -110,6 +129,17 @@ extension SettingsView {
             }
             CustomAgentsSection()
         }
+    }
+
+    private var builtInAgentStats: [AgentKind: AgentCard.Stats] {
+        var out: [AgentKind: AgentCard.Stats] = [:]
+        for s in model.sessions.values where s.agent != .custom && s.parentId == nil && !s.isUnstarted {
+            out[s.agent, default: .init()].total += 1
+        }
+        for s in model.activeSessions where s.agent != .custom && s.parentId == nil {
+            out[s.agent, default: .init()].active += 1
+        }
+        return out
     }
 
     /// The outcome of the last install, uninstall or login-item change, selectable for copying.
@@ -423,12 +453,33 @@ struct AuthorizationSteps: View {
     }
 }
 
-/// A compact block for one built-in agent in Settings › Agent integrations.
+/// A uniform-size block for one built-in agent in Settings › Agent integrations.
 private struct AgentCard: View {
+    struct Stats {
+        var total = 0
+        var active = 0
+    }
+
     let integration: any Integration
     let status: IntegrationStatus
+    let stats: Stats
     let onApply: (Bool) -> Void
     @State private var hover = false
+    @State private var showNote = false
+
+    private var statsText: String {
+        if stats.total == 0 {
+            return String(localized: "No sessions yet")
+        }
+        if stats.active > 0 {
+            return stats.total == 1
+                ? String(localized: "1 session · \(stats.active) active")
+                : String(localized: "\(stats.total) sessions · \(stats.active) active")
+        }
+        return stats.total == 1
+            ? String(localized: "1 session")
+            : String(localized: "\(stats.total) sessions")
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
@@ -438,18 +489,33 @@ private struct AgentCard: View {
                 Text(integration.agent.displayName)
                     .font(.ui(.body, .medium))
                     .lineLimit(1)
+                Spacer(minLength: Space.xs)
+                if let note = integration.postInstallNote {
+                    Button { showNote.toggle() } label: {
+                        Image(systemName: "info.circle")
+                            .font(.ui(.callout))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(note)
+                    .popover(isPresented: $showNote, arrowEdge: .top) {
+                        Text(note)
+                            .font(.ui(.footnote))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: 240, alignment: .leading)
+                            .padding(Space.l)
+                    }
+                }
             }
-            if status == .needsAuthorization {
-                AuthorizationSteps(integration: integration)
-                    .padding(.top, Space.m)
-            } else if let note = integration.postInstallNote {
-                Text(note)
-                    .font(.ui(.footnote))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, Space.m)
-            }
-            Spacer(minLength: Space.l)
+            Text(statsText)
+                .font(.ui(.footnote).monospacedDigit())
+                .foregroundStyle(stats.total > 0 ? .secondary : .tertiary)
+                .lineLimit(1)
+                .padding(.top, Space.m)
+            Spacer(minLength: Space.m)
             HStack(spacing: Space.xs) {
                 StatusBadge(status: status)
                 Spacer(minLength: Space.xs)
@@ -469,7 +535,7 @@ private struct AgentCard: View {
             }
         }
         .padding(Space.l)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 108, maxHeight: 108, alignment: .topLeading)
         .surface(shape, fill: hover ? Fill.cardHover : Fill.card)
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.12), value: hover)

@@ -496,17 +496,23 @@ public struct SessionState: Codable, Equatable, Identifiable, Sendable {
     /// conversation `id` (`/c/<id>`).
     public static func matchesAntigravityURL(_ raw: String, conversationId id: String) -> Bool {
         guard !id.isEmpty, !id.contains("/"), !id.contains("?"), !id.contains("#") else { return false }
-        func matchesPath(_ s: String) -> Bool {
+        return antigravityConversationId(fromURL: raw) == id
+    }
+
+    /// Extracts `<id>` from an Antigravity conversation route URL (`.../c/<id>`), or `nil` otherwise.
+    public static func antigravityConversationId(fromURL raw: String) -> String? {
+        func extract(_ s: String) -> String? {
             let path = s.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: { $0 == "?" || $0 == "#" })[0]
             let comps = path.split(separator: "/")
-            guard comps.count >= 2 else { return false }
-            return comps[comps.count - 2] == "c" && comps[comps.count - 1] == id
+            guard comps.count >= 2, comps[comps.count - 2] == "c" else { return nil }
+            let id = String(comps[comps.count - 1])
+            return id.isEmpty ? nil : id
         }
         if let url = URL(string: raw) {
-            if matchesPath(url.path) { return true }
-            if let frag = url.fragment, matchesPath(frag) { return true }
+            if let id = extract(url.path) { return id }
+            if let frag = url.fragment, let id = extract(frag) { return id }
         }
-        return matchesPath(raw)
+        return extract(raw)
     }
 
     /// How long an ended session keeps its Wave token, so it can be resumed in its tab.

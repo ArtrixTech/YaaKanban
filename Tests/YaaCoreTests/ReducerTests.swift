@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import YaaCore
 
@@ -2293,10 +2294,69 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(SessionState.matchesAntigravityURL("/c/\(id)", conversationId: id))
         #expect(SessionState.matchesAntigravityURL("http://127.0.0.1:54321/#/c/\(id)", conversationId: id))
         #expect(SessionState.matchesAntigravityURL("http://127.0.0.1:54321/app/c/\(id)", conversationId: id))
+        #expect(SessionState.antigravityConversationId(fromURL: "http://127.0.0.1:54321/c/\(id)") == id)
+        #expect(SessionState.antigravityConversationId(fromURL: "https://example.com/docs") == nil)
         #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)/extra", conversationId: id))
         #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/other-id", conversationId: id))
         #expect(!SessionState.matchesAntigravityURL("conversation://\(id)", conversationId: id))
         #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)", conversationId: ""))
         #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)", conversationId: "a/b"))
+    }
+
+    @Test func antigravityIndexTitlesAndParentLinks() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-idx-\(UUID().uuidString)")
+        let agDir = dir.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let setup = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO conversation_summaries VALUES ('root-1', 'Apple Golf Card Polish', '');
+            INSERT INTO conversation_summaries VALUES ('sub-1', '', 'root-1');
+            INSERT INTO conversation_summaries VALUES ('sub-2', '', 'sub-1');
+            INSERT INTO conversation_summaries VALUES ('cyc-a', 'A', 'cyc-b');
+            INSERT INTO conversation_summaries VALUES ('cyc-b', 'B', 'cyc-a');
+            """
+        #expect(sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+        var rootSession = SessionState(agent: .antigravity, sessionId: "root-1", at: Date())
+        rootSession.transcriptPath = agDir.appendingPathComponent("brain/root-1/.system_generated/logs/transcript.jsonl").path
+        var subSession = SessionState(agent: .antigravity, sessionId: "sub-2", at: Date())
+        subSession.transcriptPath = agDir.appendingPathComponent("brain/sub-2/.system_generated/logs/transcript.jsonl").path
+
+        #expect(AntigravityIndex.dbURL(for: rootSession, home: dir) == dbURL)
+        #expect(index.title(for: rootSession, home: dir) == "Apple Golf Card Polish")
+        #expect(index.rootParentId(for: rootSession, home: dir) == nil)
+        #expect(index.title(for: subSession, home: dir) == nil)
+        #expect(index.rootParentId(for: subSession, home: dir) == "root-1")
+        // Cycle safety: terminates cleanly.
+        #expect(index.rootParentId(of: "cyc-a", in: dbURL) != nil)
+
+        // Flavor routing for CLI and IDE transcripts.
+        var cliSession = SessionState(agent: .antigravity, sessionId: "c1", at: Date())
+        cliSession.transcriptPath = dir.appendingPathComponent(".gemini/antigravity-cli/brain/c1/transcript.jsonl").path
+        #expect(AntigravityIndex.dbURL(for: cliSession, home: dir).path.hasSuffix("/.gemini/antigravity-cli/conversation_summaries.db"))
+
+        // WAL update invalidates cache and surfaces renamed title.
+        var db2: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db2) == SQLITE_OK)
+        usleep(10_000)
+        #expect(sqlite3_exec(db2, "UPDATE conversation_summaries SET title = 'Renamed Title' WHERE conversation_id = 'root-1';", nil, nil, nil) == SQLITE_OK)
+        // Touch WAL mtime to guarantee distinct filesystem timestamp on coarse filesystems.
+        let future = Date().addingTimeInterval(2)
+        try? FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: dbURL.path + "-wal")
+        try? FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: dbURL.path)
+        #expect(index.title(for: rootSession, home: dir) == "Renamed Title")
+        sqlite3_close(db2)
     }
 }

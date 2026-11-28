@@ -66,7 +66,6 @@
 "Droid runs no hooks in untrusted folders: choose to trust the folder the first time you open droid in a project." = "Droidは信頼されていないフォルダではフックを実行しません。プロジェクトで初めてdroidを開くときに、フォルダを信頼してください。";
 "Droid has hooksDisabled set to true (~/.factory/settings.json or hooks.json), so it runs no hooks." = "DroidのhooksDisabledがtrueになっているため（~/.factory/settings.jsonまたはhooks.json）、フックを一切実行しません。";
 "Re-enable them with /hooks in droid, or remove the setting, then come back here." = "droidの/hooksで再度有効にするか、この設定を削除して、ここに戻ってください。";
-"ZCode reads its hook config when a session starts: only sessions opened after installing will report." = "ZCodeはセッション開始時にフック設定を読み込みます。インストール後に開いたセッションだけが報告されます。";
 "ZCode's main hook switch is off (hooks.enabled in ~/.zcode/cli/config.json)." = "ZCodeのフックのメインスイッチがオフです（~/.zcode/cli/config.jsonのhooks.enabled）。";
 "Turn it on in ZCode under Settings → Hooks, or set hooks.enabled to true, then come back here." = "ZCodeの「設定」→「Hooks」でオンにするか、hooks.enabledをtrueにして、ここに戻ってください。";
 "YaaKanban's %@ hooks are disabled in ZCode." = "YaaKanbanの%@フックがZCodeで無効になっています。";
@@ -548,7 +547,7 @@
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanban 汎用 JSON と CLI フラグ形式（`prompt`、`tool_start`、`tool_end`、`permission`、`turn_end`）。";
 
 /* Antigravity & new-agent reminders */
-"Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect." = "Antigravity には独立した権限リクエストフックがないため、ツール承認は Antigravity 側で行います（質問は入力待ちとして表示されます）。フックを有効にするには新しい会話を始めるか Antigravity を再起動してください。";
+"Tool approvals stay in Antigravity; questions still show as needs input." = "ツール承認は Antigravity 側で行います（質問は入力待ちとして表示されます）。";
 "YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "YaaKanban のフックが Antigravity（~/.gemini/config/hooks.json）で無効になっています。";
 "Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "Antigravity の Customizations → Hooks で再度有効にするか、\"enabled\": true に設定してからここへ戻ってください。";
 "Install Hook" = "フックをインストール";
@@ -567,3 +566,6 @@
 "Install All" = "すべてインストール";
 "Remind when a new agent is detected" = "新しいエージェント検出時に通知";
 "Notifies you to install hooks when a supported agent is newly found on this Mac." = "対応するエージェントがこの Mac で新たに見つかったときに、フックのインストールを案内します。";
+"No sessions yet" = "セッションはまだありません";
+"1 session · %lld active" = "1 セッション · %lld 件アクティブ";
+"%lld sessions · %lld active" = "%lld セッション · %lld 件アクティブ";

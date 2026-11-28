@@ -66,7 +66,6 @@
 "Droid runs no hooks in untrusted folders: choose to trust the folder the first time you open droid in a project." = "Droid führt in nicht vertrauenswürdigen Ordnern keine Hooks aus: Vertraue dem Ordner, wenn du droid zum ersten Mal in einem Projekt öffnest.";
 "Droid has hooksDisabled set to true (~/.factory/settings.json or hooks.json), so it runs no hooks." = "Bei Droid ist hooksDisabled auf true gesetzt (~/.factory/settings.json oder hooks.json), daher führt es keine Hooks aus.";
 "Re-enable them with /hooks in droid, or remove the setting, then come back here." = "Aktiviere sie in droid mit /hooks wieder oder entferne die Einstellung. Komm dann hierher zurück.";
-"ZCode reads its hook config when a session starts: only sessions opened after installing will report." = "ZCode liest die Hook-Konfiguration beim Start einer Sitzung: Nur Sitzungen, die nach der Installation geöffnet werden, melden sich.";
 "ZCode's main hook switch is off (hooks.enabled in ~/.zcode/cli/config.json)." = "Der Hauptschalter für Hooks in ZCode ist aus (hooks.enabled in ~/.zcode/cli/config.json).";
 "Turn it on in ZCode under Settings → Hooks, or set hooks.enabled to true, then come back here." = "Aktiviere ihn in ZCode unter „Einstellungen“ → „Hooks“ oder setze hooks.enabled auf true. Komm dann hierher zurück.";
 "YaaKanban's %@ hooks are disabled in ZCode." = "Die %@-Hooks von YaaKanban sind in ZCode deaktiviert.";
@@ -548,7 +547,7 @@
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanbans neutrales JSON- & CLI-Flag-Schema (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`).";
 
 /* Antigravity & new-agent reminders */
-"Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect." = "Antigravity hat keinen eigenen Berechtigungs-Hook, daher bleiben Werkzeugfreigaben in Antigravity (Fragen erscheinen weiterhin als Eingabebedarf). Starte eine neue Unterhaltung oder Antigravity neu, damit Hooks greifen.";
+"Tool approvals stay in Antigravity; questions still show as needs input." = "Werkzeugfreigaben bleiben in Antigravity; Fragen erscheinen weiterhin als Eingabebedarf.";
 "YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "Der YaaKanban-Hook ist in Antigravity deaktiviert (~/.gemini/config/hooks.json).";
 "Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "Aktiviere ihn in Antigravity unter Customizations → Hooks erneut (oder setze \"enabled\": true) und komm dann hierher zurück.";
 "Install Hook" = "Hook installieren";
@@ -567,3 +566,6 @@
 "Install All" = "Alle installieren";
 "Remind when a new agent is detected" = "Bei neu erkanntem Agent erinnern";
 "Notifies you to install hooks when a supported agent is newly found on this Mac." = "Benachrichtigt dich zum Installieren von Hooks, wenn ein unterstützter Agent neu auf diesem Mac gefunden wird.";
+"No sessions yet" = "Noch keine Sitzungen";
+"1 session · %lld active" = "1 Sitzung · %lld aktiv";
+"%lld sessions · %lld active" = "%lld Sitzungen · %lld aktiv";

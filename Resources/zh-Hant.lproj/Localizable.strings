@@ -66,7 +66,6 @@
 "Droid runs no hooks in untrusted folders: choose to trust the folder the first time you open droid in a project." = "Droid 不會在未信任的資料夾中執行任何 hook：第一次在專案中開啟 droid 時，選擇信任該資料夾。";
 "Droid has hooksDisabled set to true (~/.factory/settings.json or hooks.json), so it runs no hooks." = "Droid 的 hooksDisabled 為 true（~/.factory/settings.json 或 hooks.json），不會執行任何 hook。";
 "Re-enable them with /hooks in droid, or remove the setting, then come back here." = "在 droid 中輸入 /hooks 重新啟用，或刪除這項設定，再回到這裡即可。";
-"ZCode reads its hook config when a session starts: only sessions opened after installing will report." = "ZCode 在工作階段開始時讀取 hook 設定：安裝後新開啟的工作階段才會回報。";
 "ZCode's main hook switch is off (hooks.enabled in ~/.zcode/cli/config.json)." = "ZCode 的 hook 總開關未開啟（~/.zcode/cli/config.json 中的 hooks.enabled）。";
 "Turn it on in ZCode under Settings → Hooks, or set hooks.enabled to true, then come back here." = "在 ZCode 的「設定 → Hooks」中開啟，或將 hooks.enabled 改成 true，再回到這裡即可。";
 "YaaKanban's %@ hooks are disabled in ZCode." = "YaaKanban 的 %@ hook 在 ZCode 中已停用。";
@@ -548,7 +547,7 @@
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanban 通用 JSON 與命令列參數協定（`prompt`、`tool_start`、`tool_end`、`permission`、`turn_end`）。";
 
 /* Antigravity & new-agent reminders */
-"Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect." = "Antigravity 沒有獨立的權限請求 hook，工具核准仍在 Antigravity 裡進行（提問仍會顯示為需要輸入）。開啟新對話或重啟 Antigravity 後 hook 才會生效。";
+"Tool approvals stay in Antigravity; questions still show as needs input." = "工具核准仍在 Antigravity 中進行，提問仍會顯示為需要輸入。";
 "YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "YaaKanban 的 hook 在 Antigravity 中已停用（~/.gemini/config/hooks.json）。";
 "Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "請在 Antigravity 的 Customizations → Hooks 重新啟用（或將 \"enabled\" 設為 true），再回到這裡。";
 "Install Hook" = "安裝 Hook";
@@ -567,3 +566,6 @@
 "Install All" = "全部安裝";
 "Remind when a new agent is detected" = "偵測到新 Agent 時提醒";
 "Notifies you to install hooks when a supported agent is newly found on this Mac." = "在這台 Mac 上新偵測到支援的 Agent 時，提醒你安裝 hook。";
+"No sessions yet" = "尚無工作階段";
+"1 session · %lld active" = "1 個工作階段 · %lld 個活躍";
+"%lld sessions · %lld active" = "%lld 個工作階段 · %lld 個活躍";

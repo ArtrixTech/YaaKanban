@@ -1,8 +1,22 @@
 # Devlog
 
-## feat(antigravity): add logo, Settings grid, and conversation jump
+## feat(antigravity): real titles, subagent folding, uniform Settings grid
 
 `PENDING` | 2026-11-28
+
+- **Changes**:
+  - **Antigravity real titles & subagent folding**: Added read-only, DB+WAL mtime-cached `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) querying `~/.gemini/antigravity*/conversation_summaries.db` for real conversation titles (`title`) and subagent parent links (`parent_conversation_id`, walking up to the root conversation). Wired into `AppModel` (`start`, `ingest`, `scan`, `linkParent`, `jump`) so Antigravity cards display real conversation titles instead of the first user prompt, subagents fold cleanly under their parent (removing phantom unjumpable subagent cards), and jumping always targets the root conversation.
+  - **Antigravity jump reliability**: Upgraded `AntigravityAdapter` (`Sources/YaaKanban/TerminalJumper.swift`) with a window-title fast path (`<title> - ...`), Chromium C++ `AXUIElementsForSearchPredicate` (`AXLinkSearchKey`) + 60k-node DFS fallback gated on real `/c/<id>` links (`SessionState.antigravityConversationId(fromURL:)`), `AXScrollToVisible` before `AXPress`, and a `⌘K` conversation picker (`conversations:<title>`) fallback (closing with Escape on miss) for conversations hidden behind sidebar pagination (`idleVisibleLimit`), collapsed projects, or archive.
+  - **Uniform Settings › Built-in agents grid**: Fixed every `AgentCard` in `Sources/YaaKanban/SettingsPage.swift` to identical `108pt` height with per-agent live session stats (`total` / `active`), moved essential `postInstallNote` caveats into an on-demand `ⓘ` tooltip/popover (removed redundant ZCode note and trimmed Antigravity note), and moved `.needsAuthorization` steps to a dedicated full-width card above the grid so grid cards never warp. Updated all 9 `Localizable.strings` (523 keys), `Architecture.md`, `docs/spec.md`, `CHANGELOG.md`, and added `AntigravityIndex` + URL extraction tests in `Tests/YaaCoreTests/ReducerTests.swift`.
+- **Reason**: Settings agent cards had uneven heights with empty gaps and noisy inline notes; Antigravity cards showed raw first user prompts instead of real titles; and clicking some Antigravity conversations failed to jump because subagents had no sidebar rows and older/paginated top-level conversations weren't mounted in the sidebar DOM.
+- **User feedback**: Requested uniform-size Built-in Agent cards with per-agent stats and only essential notes; reported Antigravity jump worked for some conversations and failed for others; requested real Antigravity conversation titles instead of first user message.
+- **Process**: Cross-referenced live `history.sqlite` against `~/.gemini/antigravity/conversation_summaries.db` and `annotations/*.pbtxt` (confirming 4 of 15 sessions were `nesting_depth=1` subagents with empty titles and no sidebar rows, plus 6+ conversations in one project hitting `idleVisibleLimit=5` / `onlyShowFirstFewConvos` and archived rows). Verified `make build` (0 new warnings), `make test` (294 tests / 49 suites), `make l10n` (523 keys / 0 problems across 9 locales), `impeccable detect --json --scope layout` (0 findings), `make install`, and visually inspected live `yaak snapshot` (`settings.png`: all 10 cards pixel-uniform with live stats, sidebar showing real Antigravity titles with subagents folded).
+- **Result**: Local `YaaKanban.app` rebuilt, signed, and installed; Settings grid is completely uniform with live stats, Antigravity cards show real titles and fold subagents, and jump covers open windows, sidebar links, and picker-searchable hidden conversations.
+- **Notes**: `AntigravityIndex` checks both `conversation_summaries.db` and `-wal` mtimes so WAL-buffered title updates surface immediately without checkpoint delay. The `⌘K` fallback never touches the clipboard and always sends Escape if no exact title match closes the picker.
+
+## feat(antigravity): add logo, Settings grid, and conversation jump
+
+`2f9f912` | 2026-11-28
 
 - **Changes**:
   - Added the official Antigravity monochrome vector icon (`Resources/AgentIcons/antigravity.svg`, extracted from Antigravity's app bundle with `viewBox="10 10 160 160"` to match sibling agent icon optical weight).

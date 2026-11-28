@@ -28,6 +28,7 @@ final class AppModel {
     @ObservationIgnored let notifier = Notifier()
     @ObservationIgnored lazy var jumper = TerminalJumper(settings: settings)
     @ObservationIgnored private let scanner = ClaudeSessionScanner()
+    @ObservationIgnored private let antigravityIndex = AntigravityIndex()
     /// Opt-in anonymous daily reports (off unless the user turned them on).
     let telemetry: TelemetryReporter
     let updater = Updater()
@@ -294,6 +295,7 @@ final class AppModel {
         } catch {
             serverError = "History unavailable: \(error)"
         }
+        syncAllAntigravityMetadata()
         beginActivity()
         // Sessions that were live when the app quit may have ended meanwhile.
         tick()
@@ -761,6 +763,16 @@ final class AppModel {
                 if s.parentId == nil, old?.turns.isEmpty ?? true, let pids = env.ancestorPids {
                     s.parentId = CallerLink.caller(of: s, ancestors: pids, among: sessions.values)
                 }
+                if s.agent == .antigravity {
+                    if s.parentId == nil, let root = antigravityIndex.rootParentId(for: s), root != s.sessionId {
+                        s.parentId = SessionState.key(.antigravity, root)
+                    }
+                    if let t = antigravityIndex.title(for: s), t != s.peek?.title {
+                        var peek = s.peek ?? TranscriptPeek()
+                        peek.title = t
+                        s.peek = peek
+                    }
+                }
                 if env.calledByAgent == true { s.calledByAgent = true }
                 return s
             }
@@ -928,6 +940,7 @@ final class AppModel {
             update(k, alert: sessions[k].map { !$0.hooked } ?? false) { SessionReducer.apply(ev, to: $0) }
         }
         for s in sessions.values where s.parentId == nil && s.status != .ended { linkParent(s.id) }
+        syncAllAntigravityMetadata()
         dropUnlistedTasks()
         // Titles for every live session; for unhooked ones also the latest prompt and reply.
         var transcripts: [(key: String, url: URL, at: Date)] = []
@@ -1252,22 +1265,63 @@ final class AppModel {
     /// Transcripts already read for a parent link (the header is written once, at start).
     @ObservationIgnored private var linkChecked: Set<String> = []
 
-    /// Links a sub-agent session to its parent, from the transcript header.
+    /// Links a sub-agent session to its parent (from pi's transcript header or Antigravity's
+    /// `conversation_summaries.db`).
     private func linkParent(_ key: String) {
-        guard !linkChecked.contains(key), let s = sessions[key], s.parentId == nil, s.agent == .pi,
-              let path = s.transcriptPath else { return }
-        let url = URL(fileURLWithPath: path)
-        // Not written yet: try again on the next event or scan.
-        guard let header = SubagentLink.header(transcript: url) else { return }
-        linkChecked.insert(key)
-        guard let parent = header.parentSession else { return }
-        let pk = SessionState.key(s.agent, parent)
-        guard pk != key else { return }
-        update(key, alert: false) { s in
-            guard var s else { return nil }
-            s.parentId = pk
-            return s
+        guard !linkChecked.contains(key), let s = sessions[key], s.parentId == nil else { return }
+        switch s.agent {
+        case .pi:
+            guard let path = s.transcriptPath else { return }
+            let url = URL(fileURLWithPath: path)
+            // Not written yet: try again on the next event or scan.
+            guard let header = SubagentLink.header(transcript: url) else { return }
+            linkChecked.insert(key)
+            guard let parent = header.parentSession else { return }
+            let pk = SessionState.key(s.agent, parent)
+            guard pk != key else { return }
+            update(key, alert: false) { s in
+                guard var s else { return nil }
+                s.parentId = pk
+                return s
+            }
+        case .antigravity:
+            // Not written to conversation_summaries.db yet: retry on the next event or scan.
+            guard antigravityIndex.summary(for: s) != nil else { return }
+            linkChecked.insert(key)
+            guard let root = antigravityIndex.rootParentId(for: s), root != s.sessionId else { return }
+            let pk = SessionState.key(.antigravity, root)
+            update(key, alert: false) { s in
+                guard var s else { return nil }
+                s.parentId = pk
+                return s
+            }
+        default:
+            return
         }
+    }
+
+    /// Refreshes real conversation titles and subagent parent links for Antigravity sessions from
+    /// Antigravity's local `conversation_summaries.db` (cached by DB + WAL mtime).
+    private func syncAllAntigravityMetadata() {
+        for key in Array(sessions.keys) {
+            guard let s = sessions[key], s.agent == .antigravity else { continue }
+            if s.parentId == nil { linkParent(key) }
+            if let t = antigravityIndex.title(for: s), t != s.peek?.title {
+                var peek = s.peek ?? TranscriptPeek()
+                peek.title = t
+                setPeek(key, peek)
+            }
+        }
+    }
+
+    /// Resolves the top-level Antigravity conversation ID and real title to focus (even for an
+    /// orphaned subagent whose parent session isn't in `sessions` yet).
+    private func antigravityJumpTarget(for s: SessionState) -> (id: String, title: String?)? {
+        guard s.agent == .antigravity else { return nil }
+        let targetId = antigravityIndex.rootParentId(for: s) ?? s.sessionId
+        let title = antigravityIndex.title(forConversationId: targetId, near: s)
+            ?? (targetId == s.sessionId ? s.peek?.title : nil)
+        return (targetId, title)
     }
 
     // MARK: User actions
@@ -1315,7 +1369,8 @@ final class AppModel {
         markRead(key)
         guard let s = sessions[key] else { return }
         record([ActivityRow(at: Date(), session: key, kind: .focus)])
-        guard Self.isGone(s) else { telemetry.count(.jump(s.terminal)); jumper.jump(to: s); return }
+        let agTarget = antigravityJumpTarget(for: s)
+        guard Self.isGone(s) else { telemetry.count(.jump(s.terminal)); jumper.jump(to: s, antigravityTarget: agTarget); return }
         let runners = waveRunners(for: s)
         let cmd = resumeCommand(for: s)
         let agentName = displayName(for: s)
@@ -1330,7 +1385,7 @@ final class AppModel {
             switch answer {
             case .alertFirstButtonReturn:
                 telemetry.count(.resume)
-                jumper.resume(s, resumeCommand: cmd, agentName: agentName, wave: runners) {
+                jumper.resume(s, resumeCommand: cmd, agentName: agentName, antigravityTarget: agTarget, wave: runners) {
                     Self.tellResumeFailed(s, agentName: agentName)
                 }
             case .alertSecondButtonReturn where canCopy:

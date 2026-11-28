@@ -15,12 +15,12 @@ struct TerminalJumper {
     enum Outcome { case activated(String), copied }
 
     @discardableResult
-    func jump(to s: SessionState) -> Outcome {
+    func jump(to s: SessionState, antigravityTarget: (id: String, title: String?)? = nil) -> Outcome {
         // The alert comes up once the click has returned (see `runLater`), and the jump goes ahead
         // once it is answered.
         if needsAccessibility(s), shouldAsk {
             Self.askedThisLaunch = true
-            explainAccessibility { jump(to: s) }
+            explainAccessibility { jump(to: s, antigravityTarget: antigravityTarget) }
             return .activated("")
         }
         if s.isAntigravityApp, let app = Self.antigravityRunningApp(for: s) {
@@ -30,7 +30,10 @@ struct TerminalJumper {
             } else {
                 app.bringForward()
                 if AXIsProcessTrusted() {
-                    AntigravityAdapter(pid: app.processIdentifier, conversationId: s.sessionId, project: s.projectName).selectConversation()
+                    let targetId = antigravityTarget?.id ?? s.sessionId
+                    let targetTitle = antigravityTarget?.title ?? s.peek?.title
+                    AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
+                                       conversationTitle: targetTitle, project: s.projectName).selectConversation()
                 }
             }
             return .activated(app.localizedName ?? "Antigravity")
@@ -86,9 +89,12 @@ struct TerminalJumper {
     /// on the main thread when none of them could open the block.
     @discardableResult
     func resume(_ s: SessionState, resumeCommand: String? = nil, agentName: String? = nil,
+                antigravityTarget: (id: String, title: String?)? = nil,
                 wave: [TerminalContext] = [], waveFailed: @escaping @MainActor () -> Void = {}) -> Outcome {
         let cmd = resumeCommand ?? s.resumeCommand
         if s.isAntigravityApp, cmd == nil {
+            let targetId = antigravityTarget?.id ?? s.sessionId
+            let targetTitle = antigravityTarget?.title ?? s.peek?.title
             if let app = Self.antigravityRunningApp(for: s) {
                 if Self.isEditor(app) {
                     app.activate()
@@ -96,17 +102,19 @@ struct TerminalJumper {
                 } else {
                     app.bringForward()
                     if AXIsProcessTrusted() {
-                        AntigravityAdapter(pid: app.processIdentifier, conversationId: s.sessionId, project: s.projectName).selectConversation()
+                        AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
+                                           conversationTitle: targetTitle, project: s.projectName).selectConversation()
                     }
                 }
                 return .activated(app.localizedName ?? "Antigravity")
             }
             if let appURL = Self.antigravityAppURL(for: s) {
-                let sid = s.sessionId, project = s.projectName
+                let project = s.projectName
                 let isIDE = Self.antigravityBundleId(for: s) == Self.antigravityIDEBundleId
                 NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration()) { app, _ in
                     guard let app, !isIDE, AXIsProcessTrusted() else { return }
-                    AntigravityAdapter(pid: app.processIdentifier, conversationId: sid, project: project, attempts: 16).selectConversation()
+                    AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
+                                       conversationTitle: targetTitle, project: project, attempts: 16).selectConversation()
                 }
                 return .activated("Antigravity")
             }
@@ -634,81 +642,271 @@ struct TabbyTabBar {
     }
 }
 
-/// Antigravity Desktop App: Electron app without a conversation deep-link URL scheme. Its sidebar
-/// renders each conversation as an `<a href="/c/<conversationId>">` link, which Electron exposes as
-/// an `AXLink` with `AXURL` once `AXManualAccessibility` is enabled. Pressing that link switches
-/// directly to the conversation.
+/// Antigravity Desktop App: Electron app without a conversation deep-link URL scheme.
+/// 1. If a window's title already shows the target conversation, raise it directly.
+/// 2. Otherwise enable `AXManualAccessibility`, find the sidebar `<a href="/c/<conversationId>">`
+///    `AXLink` (via Chromium's native `AXLinkSearchKey` predicate with a DFS fallback), scroll it
+///    into view, and press it.
+/// 3. If the conversation isn't currently mounted in the sidebar (e.g. hidden behind "Show more",
+///    collapsed project, or archived) and we know its real title, fall back to Antigravity's `⌘K`
+///    conversation picker (`conversations:<title>`) and press the exact matching result (closing
+///    with Escape if no exact match appears).
 struct AntigravityAdapter: Sendable {
     let pid: pid_t
     let conversationId: String
+    let conversationTitle: String?
     let project: String?
     var attempts: Int = 8
 
     func selectConversation() {
-        let pid = pid, id = conversationId, project = project, maxAttempts = attempts
+        let pid = pid, id = conversationId, title = conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let project = project, maxAttempts = attempts
         DispatchQueue.global(qos: .userInitiated).async {
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            var sawLinksOnPriorAttempt = false
+
+            // Fast path: conversation is already open in a window ("<title> - <project> - Antigravity").
+            if let title, !title.isEmpty {
+                let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+                if let w = windows.first(where: { Self.windowShowsTitle($0, title: title) }) {
+                    Self.raise(w)
+                    return
+                }
+            }
+
+            // Primary path: exact UUID match against sidebar/history `<a href="/c/<id>">` links.
+            var sawConvoLinksOnPriorAttempt = false
             for attempt in 0..<maxAttempts {
                 if attempt > 0 { usleep(200_000) }
                 let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
-                var sawLinks = false
+                var sawConvoLinks = false
                 for w in windows {
-                    var visited = 0
-                    if let link = Self.findLink(in: w, id: id, depth: 0, visited: &visited, sawLinks: &sawLinks) {
-                        AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
-                        AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    if let link = Self.findConversationLink(in: w, id: id, sawConversationLinks: &sawConvoLinks) {
+                        Self.raise(w)
+                        AXUIElementPerformAction(link, "AXScrollToVisible" as CFString)
+                        usleep(30_000)
                         if AXUIElementPerformAction(link, kAXPressAction as CFString) == .success {
                             return
                         }
                     }
                 }
-                // Once the web view's AX tree is populated with links, give it at most one retry
-                // before falling back to raising the window matching the project title.
-                if sawLinksOnPriorAttempt { break }
-                sawLinksOnPriorAttempt = sawLinks
+                if sawConvoLinksOnPriorAttempt { break }
+                sawConvoLinksOnPriorAttempt = sawConvoLinks
             }
+
+            // Fallback: conversation is hidden behind "Show more" / collapsed project / archived.
+            // Open Antigravity's `⌘K` conversation picker and select the exact matching title.
+            if let title, !title.isEmpty, Self.openViaPicker(app: app, pid: pid, title: title) {
+                return
+            }
+
+            // Final fallback: raise a window matching the project name.
             if let project {
                 let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
                 if let w = windows.first(where: { (Self.attr($0, kAXTitleAttribute) as? String)?.localizedCaseInsensitiveContains(project) == true }) {
-                    AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                    AXUIElementPerformAction(w, kAXRaiseAction as CFString)
-                    AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    Self.raise(w)
                 }
             }
         }
     }
 
-    private static let maxDepth = 48
-    private static let maxNodes = 15_000
+    private static let maxDepth = 64
+    private static let maxNodes = 60_000
     private static let leafRoles: Set<String> = [
         kAXStaticTextRole as String, kAXImageRole as String,
         kAXTextFieldRole as String, kAXTextAreaRole as String,
     ]
 
-    private static func findLink(in e: AXUIElement, id: String, depth: Int, visited: inout Int, sawLinks: inout Bool) -> AXUIElement? {
+    private static func windowShowsTitle(_ w: AXUIElement, title: String) -> Bool {
+        guard let wt = attr(w, kAXTitleAttribute) as? String else { return false }
+        let lower = wt.lowercased(), needle = title.lowercased()
+        return lower == needle || lower.hasPrefix(needle + " - ")
+    }
+
+    private static func raise(_ w: AXUIElement) {
+        AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+    }
+
+    /// Searches `w` for `<a href="/c/<id>">`: tries Chromium's C++ `AXLinkSearchKey` predicate on
+    /// every `AXWebArea` first (unbounded by depth/node count), then falls back to DFS.
+    private static func findConversationLink(in w: AXUIElement, id: String, sawConversationLinks: inout Bool) -> AXUIElement? {
+        var webAreas: [AXUIElement] = []
+        collectWebAreas(in: w, depth: 0, out: &webAreas)
+        let predicate: [String: Any] = ["AXDirection": "AXDirectionNext", "AXSearchKey": "AXLinkSearchKey"]
+        var searchedViaPredicate = false
+        for area in webAreas {
+            var v: AnyObject?
+            if AXUIElementCopyParameterizedAttributeValue(area, "AXUIElementsForSearchPredicate" as CFString, predicate as CFDictionary, &v) == .success,
+               let links = v as? [AXUIElement], !links.isEmpty {
+                searchedViaPredicate = true
+                for link in links {
+                    if let raw = linkURL(link), let foundId = SessionState.antigravityConversationId(fromURL: raw) {
+                        sawConversationLinks = true
+                        if foundId == id { return link }
+                    }
+                }
+            }
+        }
+        if searchedViaPredicate && sawConversationLinks { return nil }
+        var visited = 0
+        return findLinkDFS(in: w, id: id, depth: 0, visited: &visited, sawConversationLinks: &sawConversationLinks)
+    }
+
+    private static func collectWebAreas(in e: AXUIElement, depth: Int, out: inout [AXUIElement]) {
+        guard depth <= 16 else { return }
+        let role = attr(e, kAXRoleAttribute) as? String
+        if role == "AXWebArea" {
+            out.append(e)
+            return
+        }
+        if let role, leafRoles.contains(role) { return }
+        for child in children(e) { collectWebAreas(in: child, depth: depth + 1, out: &out) }
+    }
+
+    private static func findLinkDFS(in e: AXUIElement, id: String, depth: Int, visited: inout Int, sawConversationLinks: inout Bool) -> AXUIElement? {
         guard depth <= maxDepth, visited < maxNodes else { return nil }
         visited += 1
         let role = attr(e, kAXRoleAttribute) as? String
         if role == "AXLink" {
-            sawLinks = true
-            let raw: String? = (attr(e, kAXURLAttribute) as? URL)?.absoluteString
-                ?? (attr(e, kAXURLAttribute) as? NSURL)?.absoluteString
-                ?? (attr(e, kAXURLAttribute) as? String)
-            if let raw, SessionState.matchesAntigravityURL(raw, conversationId: id) {
-                return e
+            if let raw = linkURL(e), let foundId = SessionState.antigravityConversationId(fromURL: raw) {
+                sawConversationLinks = true
+                if foundId == id { return e }
             }
             return nil
         }
         if let role, leafRoles.contains(role) { return nil }
         for child in children(e) {
-            if let hit = findLink(in: child, id: id, depth: depth + 1, visited: &visited, sawLinks: &sawLinks) {
+            if let hit = findLinkDFS(in: child, id: id, depth: depth + 1, visited: &visited, sawConversationLinks: &sawConversationLinks) {
                 return hit
             }
         }
         return nil
+    }
+
+    /// Uses Antigravity's `⌘K` conversation picker (`conversations:<title>`) when a conversation is
+    /// not mounted in the sidebar DOM. Always closes the picker with Escape if no exact match is pressed.
+    private static func openViaPicker(app: AXUIElement, pid: pid_t, title: String) -> Bool {
+        // Wait briefly for `bringForward()` to make Antigravity frontmost.
+        var front = false
+        for _ in 0..<5 {
+            if (attr(app, kAXFrontmostAttribute) as? Bool) == true { front = true; break }
+            usleep(40_000)
+        }
+        guard front else { return false }
+
+        // Ensure a window is raised before sending ⌘K.
+        let windows = (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        guard let window = windows.first else { return false }
+        raise(window)
+
+        // Open Antigravity's conversation picker via ⌘K (kVK_ANSI_K = 0x28).
+        postKey(0x28, flags: .maskCommand, to: pid)
+
+        var field: AXUIElement?
+        for _ in 0..<8 {
+            usleep(50_000)
+            if let focused = focusedElement(of: app), (attr(focused, kAXRoleAttribute) as? String) == (kAXTextFieldRole as String) {
+                field = focused
+                break
+            }
+        }
+        guard let field else { return false }
+
+        let query = "conversations:\(title)"
+        guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, query as CFString) == .success else {
+            postKey(0x35, flags: [], to: pid)
+            return false
+        }
+
+        // Wait for search results (FTS / Redux cache) and click the exact title match inside the dialog.
+        let needle = title.lowercased()
+        for _ in 0..<10 {
+            usleep(100_000)
+            let roots = dialogRoots(in: window, fallback: field)
+            for root in roots {
+                var visited = 0
+                if let match = findResult(in: root, titleLower: needle, excluding: field, depth: 0, visited: &visited) {
+                    if pressElementOrAncestor(match) {
+                        usleep(120_000)
+                        if focusedElement(of: app).map({ !CFEqual($0, field) }) ?? true {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        // Leave Antigravity clean if nothing matched.
+        postKey(0x35, flags: [], to: pid)
+        return false
+    }
+
+    private static func focusedElement(of app: AXUIElement) -> AXUIElement? {
+        var v: AnyObject?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &v) == .success, let v else { return nil }
+        return (v as! AXUIElement)
+    }
+
+    private static func dialogRoots(in window: AXUIElement, fallback field: AXUIElement) -> [AXUIElement] {
+        // Walk up from the picker's text field to its modal container (typically 3–6 ancestors up).
+        var cur = field
+        var candidate: AXUIElement?
+        for _ in 0..<8 {
+            var pv: AnyObject?
+            guard AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &pv) == .success, let pv else { break }
+            let parent = pv as! AXUIElement
+            let role = attr(parent, kAXRoleAttribute) as? String
+            if role == "AXWebArea" || role == (kAXWindowRole as String) { break }
+            candidate = parent
+            if role == "AXDialog" || role == "AXSheet" { return [parent] }
+            cur = parent
+        }
+        return candidate.map { [$0] } ?? [window]
+    }
+
+    private static func findResult(in e: AXUIElement, titleLower: String, excluding field: AXUIElement, depth: Int, visited: inout Int) -> AXUIElement? {
+        guard depth <= 20, visited < 2_000, !CFEqual(e, field) else { return nil }
+        visited += 1
+        let role = attr(e, kAXRoleAttribute) as? String
+        if role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String) { return nil }
+        for key in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let text = (attr(e, key) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty, text.lowercased() == titleLower {
+                return e
+            }
+        }
+        for child in children(e) {
+            if let hit = findResult(in: child, titleLower: titleLower, excluding: field, depth: depth + 1, visited: &visited) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private static func pressElementOrAncestor(_ el: AXUIElement) -> Bool {
+        var cur = el
+        for _ in 0..<5 {
+            if AXUIElementPerformAction(cur, kAXPressAction as CFString) == .success { return true }
+            var pv: AnyObject?
+            guard AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &pv) == .success, let pv else { break }
+            cur = pv as! AXUIElement
+        }
+        return false
+    }
+
+    private static func postKey(_ code: CGKeyCode, flags: CGEventFlags, to pid: pid_t) {
+        for down in [true, false] {
+            guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else { continue }
+            ev.flags = flags
+            ev.postToPid(pid)
+        }
+    }
+
+    private static func linkURL(_ e: AXUIElement) -> String? {
+        (attr(e, kAXURLAttribute) as? URL)?.absoluteString
+            ?? (attr(e, kAXURLAttribute) as? NSURL)?.absoluteString
+            ?? (attr(e, kAXURLAttribute) as? String)
     }
 
     private static func children(_ e: AXUIElement) -> [AXUIElement] {

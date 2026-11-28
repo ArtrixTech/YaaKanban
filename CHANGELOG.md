@@ -9,9 +9,9 @@ the update.
 
 ### Added
 
-- Antigravity support: connects to Antigravity App, CLI (`agy`), and IDE via `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), with its official logo, token usage and reply tracking from `transcript.jsonl`, `ask_question` / `ask_permission` needs-input detection, `agy --conversation` CLI resume, and direct conversation jumping in the Antigravity desktop app.
+- Antigravity support: connects to Antigravity App, CLI (`agy`), and IDE via `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), with its official logo, real conversation titles and subagent folding from `conversation_summaries.db`, token usage and reply tracking from `transcript.jsonl`, `ask_question` / `ask_permission` needs-input detection, `agy --conversation` CLI resume, and direct conversation jumping in the Antigravity desktop app.
 - New agent detection reminder: when a newly installed supported agent is detected on your Mac without YaaKanban hooks yet, YaaKanban notifies you (system notification with an Install Hook action, dismissible floating-panel banner, menu-bar row, and Settings › Agent integrations banner) so you can update hooks in one click. Toggleable in Settings › Alerts.
-- Settings › Agent integrations now displays built-in agents in a compact 2-column card grid so more agents fit on screen at once.
+- Settings › Agent integrations now displays built-in agents in a uniform 2-column card grid with per-agent session counts and on-demand caveat popovers so more agents fit cleanly on screen at once.
 
 ## [0.2.8] - 2026-11-26
 

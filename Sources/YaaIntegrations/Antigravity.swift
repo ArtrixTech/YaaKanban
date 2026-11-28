@@ -17,7 +17,7 @@ public struct AntigravityIntegration: Integration {
     public static let events = ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"]
 
     public var postInstallNote: String? {
-        String(localized: "Antigravity has no separate permission-request hook, so tool approvals stay in Antigravity (questions still show as needs input). Start a new conversation or restart Antigravity for hooks to take effect.")
+        String(localized: "Tool approvals stay in Antigravity; questions still show as needs input.")
     }
 
     func file(_ home: URL) -> URL { home.appendingPathComponent(".gemini/config/hooks.json") }
