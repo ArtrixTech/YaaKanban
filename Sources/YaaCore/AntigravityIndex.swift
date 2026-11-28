@@ -4,15 +4,20 @@ import SQLite3
 /// Metadata read from Antigravity's local `conversation_summaries.db`.
 public struct AntigravitySummary: Equatable, Sendable {
     public var title: String?
+    /// Subagent / workflow-worker parent UUID (folds under its parent card).
     public var parentId: String?
+    /// Host conversation UUID for a `/btw` side question (stays an independent card,
+    /// but jumps to this host conversation and selects its side-question tab).
+    public var sideQuestionParentId: String?
     public var status: String?
     public var notFullyIdle: Bool
     public var killed: Bool
 
-    public init(title: String? = nil, parentId: String? = nil, status: String? = nil,
-                notFullyIdle: Bool = false, killed: Bool = false) {
+    public init(title: String? = nil, parentId: String? = nil, sideQuestionParentId: String? = nil,
+                status: String? = nil, notFullyIdle: Bool = false, killed: Bool = false) {
         self.title = title
         self.parentId = parentId
+        self.sideQuestionParentId = sideQuestionParentId
         self.status = status
         self.notFullyIdle = notFullyIdle
         self.killed = killed
@@ -21,6 +26,25 @@ public struct AntigravitySummary: Equatable, Sendable {
     /// True while Antigravity reports active work (planner running, or turn idle while waiting on
     /// background commands, subagents, workflows, or timers). Mirrors Antigravity's own `notFullyIdle`.
     public var isBackgroundWorking: Bool { !killed && notFullyIdle }
+
+    /// True when this conversation is a `/btw` side question hosted inside another conversation's side panel.
+    public var isSideQuestion: Bool { sideQuestionParentId != nil }
+}
+
+/// Resolved destination when focusing an Antigravity desktop conversation from YaaKanban.
+public struct AntigravityJumpTarget: Equatable, Sendable {
+    /// Top-level Antigravity conversation UUID present in the sidebar / `⌘K` picker.
+    public var conversationId: String
+    /// Real title of `conversationId`, used for window-title matching and `⌘K` picker fallback.
+    public var conversationTitle: String?
+    /// Title of the `/btw` side-question tab inside `conversationId`'s right panel, if jumping to a side question.
+    public var sideQuestionTitle: String?
+
+    public init(conversationId: String, conversationTitle: String? = nil, sideQuestionTitle: String? = nil) {
+        self.conversationId = conversationId
+        self.conversationTitle = conversationTitle
+        self.sideQuestionTitle = sideQuestionTitle
+    }
 }
 
 /// Read-only, mtime-cached lookup over Antigravity's local `conversation_summaries.db`
@@ -68,10 +92,16 @@ public final class AntigravityIndex {
         lookup(conversationId: id, in: Self.dbURL(for: session, home: home))?.title
     }
 
-    /// Walks `parent_conversation_id` links up to the root top-level conversation UUID, or `nil`
-    /// if `session` is itself top-level (or unknown).
+    /// Walks `parent_conversation_id` links up to the root folding parent UUID, or `nil`
+    /// if `session` should appear as a top-level card (including `/btw` side questions).
     public func rootParentId(for session: SessionState, home: URL = Paths.home()) -> String? {
         rootParentId(of: session.sessionId, in: Self.dbURL(for: session, home: home))
+    }
+
+    /// Resolves the top-level Antigravity conversation to focus for `session`, traversing both
+    /// subagent (`parentId`) and `/btw` side-question (`sideQuestionParentId`) links.
+    public func jumpTarget(for session: SessionState, home: URL = Paths.home()) -> AntigravityJumpTarget {
+        jumpTarget(of: session.sessionId, fallbackTitle: session.peek?.title, in: Self.dbURL(for: session, home: home))
     }
 
     public func lookup(conversationId: String, in dbURL: URL) -> AntigravitySummary? {
@@ -89,6 +119,28 @@ public final class AntigravityIndex {
             cur = parent
         }
         return root
+    }
+
+    public func jumpTarget(of conversationId: String, fallbackTitle: String? = nil, in dbURL: URL) -> AntigravityJumpTarget {
+        let map = entries(in: dbURL)
+        var cur = conversationId
+        var seen: Set<String> = [cur]
+        var sideQuestionTitle: String?
+        for _ in 0..<8 {
+            guard let entry = map[cur] else { break }
+            if let parent = entry.parentId, !parent.isEmpty, seen.insert(parent).inserted {
+                cur = parent
+            } else if let host = entry.sideQuestionParentId, !host.isEmpty, seen.insert(host).inserted {
+                if sideQuestionTitle == nil {
+                    sideQuestionTitle = entry.title ?? (cur == conversationId ? fallbackTitle : nil)
+                }
+                cur = host
+            } else {
+                break
+            }
+        }
+        let hostTitle = map[cur]?.title ?? (cur == conversationId ? fallbackTitle : nil)
+        return AntigravityJumpTarget(conversationId: cur, conversationTitle: hostTitle, sideQuestionTitle: sideQuestionTitle)
     }
 
     private func entries(in dbURL: URL) -> [String: AntigravitySummary] {
@@ -132,6 +184,8 @@ public final class AntigravityIndex {
         defer { sqlite3_finalize(stmt) }
 
         var out: [String: AntigravitySummary] = [:]
+        var annotationSideParents: [String: String] = [:]
+        var sideQuestionTitles: [String: String] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard let cId = sqlite3_column_text(stmt, 0) else { continue }
             let id = String(cString: cId)
@@ -148,6 +202,14 @@ public final class AntigravityIndex {
                 if len > 0 {
                     rawMeta = parseRawSummary(Data(bytes: blob, count: len))
                 }
+            }
+
+            for childId in rawMeta.sideQuestionIds where childId != id {
+                annotationSideParents[childId] = id
+            }
+            for (childId, sqTitle) in rawMeta.sideQuestionTitles where childId != id {
+                annotationSideParents[childId] = id
+                sideQuestionTitles[childId] = sqTitle
             }
 
             func validParent(_ candidate: String?) -> String? {
@@ -184,12 +246,48 @@ public final class AntigravityIndex {
                 killed: killed
             )
         }
+
+        // Antigravity stores `/btw` side-question ownership in `conversation_parents` instead of
+        // adding rows to `conversation_summaries`. Read it when present so side questions keep
+        // their own cards while resolving their real title and host conversation for jumping.
+        var parentStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT conversation_id, parent_id FROM conversation_parents;", -1, &parentStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(parentStmt) }
+            while sqlite3_step(parentStmt) == SQLITE_ROW {
+                guard let cChild = sqlite3_column_text(parentStmt, 0),
+                      let cParent = sqlite3_column_text(parentStmt, 1) else { continue }
+                let childId = String(cString: cChild).trimmingCharacters(in: .whitespacesAndNewlines)
+                let hostId = String(cString: cParent).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !childId.isEmpty, !hostId.isEmpty, childId != hostId else { continue }
+                if var existing = out[childId] {
+                    if existing.parentId == nil { existing.sideQuestionParentId = hostId }
+                    if existing.title == nil { existing.title = sideQuestionTitles[childId] }
+                    out[childId] = existing
+                } else {
+                    out[childId] = AntigravitySummary(
+                        title: sideQuestionTitles[childId],
+                        parentId: nil,
+                        sideQuestionParentId: hostId
+                    )
+                }
+            }
+        }
+
+        // Fallback if `conversation_parents` is absent or lagged behind parent annotations; skip
+        // ids that already have their own `conversation_summaries` row (e.g. promoted `/btw`).
+        for (childId, hostId) in annotationSideParents where out[childId] == nil {
+            out[childId] = AntigravitySummary(
+                title: sideQuestionTitles[childId],
+                parentId: nil,
+                sideQuestionParentId: hostId
+            )
+        }
         return out
     }
 
-    /// Subset of `CascadeTrajectorySummary.trajectory_metadata` (`field 17`, `CortexTrajectoryMetadata`)
-    /// needed to link child conversations (including `run_workflow` workers whose SQLite
-    /// `parent_conversation_id` column stays empty) and label folded subagent rows.
+    /// Subset of `CascadeTrajectorySummary`:
+    /// - `annotations` (`field 15`, `ConversationAnnotations`): `/btw` side-question IDs & titles.
+    /// - `trajectory_metadata` (`field 17`, `CortexTrajectoryMetadata`): subagent & workflow-worker links and labels.
     struct RawSummaryMeta: Equatable {
         var parentConversationId: String?
         var rootConversationId: String?
@@ -199,16 +297,45 @@ public final class AntigravityIndex {
         var sourceRootConversationId: String?
         var subagentType: String?
         var subagentRole: String?
+        var sideQuestionIds: [String] = []
+        var sideQuestionTitles: [String: String] = [:]
     }
 
     static func parseRawSummary(_ data: Data) -> RawSummaryMeta {
         var meta = RawSummaryMeta()
         parseMessage(data[...]) { field, wire, slice in
-            // CascadeTrajectorySummary.trajectory_metadata = field 17 (length-delimited message)
-            guard field == 17, wire == 2 else { return }
-            parseTrajectoryMetadata(slice, into: &meta)
+            guard wire == 2 else { return }
+            switch field {
+            case 15: // CascadeTrajectorySummary.annotations (ConversationAnnotations)
+                parseAnnotations(slice, into: &meta)
+            case 17: // CascadeTrajectorySummary.trajectory_metadata (CortexTrajectoryMetadata)
+                parseTrajectoryMetadata(slice, into: &meta)
+            default:
+                break
+            }
         }
         return meta
+    }
+
+    private static func parseAnnotations(_ data: Data.SubSequence, into meta: inout RawSummaryMeta) {
+        parseMessage(data) { field, wire, slice in
+            guard wire == 2 else { return }
+            switch field {
+            case 17: // side_question_cascade_ids (repeated string)
+                if let s = nonEmptyUTF8(slice) { meta.sideQuestionIds.append(s) }
+            case 18: // side_question_titles (map<string, string>: f1 = key, f2 = value)
+                var key: String?
+                var val: String?
+                parseMessage(slice) { entryField, entryWire, entrySlice in
+                    guard entryWire == 2 else { return }
+                    if entryField == 1 { key = nonEmptyUTF8(entrySlice) }
+                    else if entryField == 2 { val = nonEmptyUTF8(entrySlice) }
+                }
+                if let key, let val { meta.sideQuestionTitles[key] = val }
+            default:
+                break
+            }
+        }
     }
 
     private static func parseTrajectoryMetadata(_ data: Data.SubSequence, into meta: inout RawSummaryMeta) {

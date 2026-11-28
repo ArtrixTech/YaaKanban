@@ -2513,4 +2513,150 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(index.rootParentId(of: "broken", in: dbURL) == nil)
         #expect(index.lookup(conversationId: "broken", in: dbURL)?.title == "Still Readable")
     }
+
+    @Test func antigravitySideQuestionsResolveTitlesAndJumpTargets() throws {
+        func pbVarint(_ v: UInt64) -> Data {
+            var x = v
+            var out = Data()
+            repeat {
+                var byte = UInt8(x & 0x7F)
+                x >>= 7
+                if x != 0 { byte |= 0x80 }
+                out.append(byte)
+            } while x != 0
+            return out
+        }
+        func pbBytes(_ field: UInt64, _ payload: Data) -> Data {
+            pbVarint((field << 3) | 2) + pbVarint(UInt64(payload.count)) + payload
+        }
+        func pbString(_ field: UInt64, _ s: String) -> Data { pbBytes(field, Data(s.utf8)) }
+        func pbMapEntry(_ field: UInt64, key: String, value: String) -> Data {
+            pbBytes(field, pbString(1, key) + pbString(2, value))
+        }
+
+        // Parent conversation annotations (field 15):
+        // - f17: side_question_cascade_ids
+        // - f18: side_question_titles (map<string, string>)
+        let annotations = pbString(1, "有机CMF设计")
+            + pbString(17, "btw-titled")
+            + pbString(17, "btw-untitled")
+            + pbString(17, "btw-ann-only")
+            + pbString(17, "btw-promoted")
+            + pbMapEntry(18, key: "btw-titled", value: "B5 Color Expansion And Posters")
+            + pbMapEntry(18, key: "btw-ann-only", value: "Annotation Only Side Question")
+            + pbMapEntry(18, key: "btw-promoted", value: "Old Side Question Title")
+        let hostRaw = pbString(1, "有机CMF设计") + pbBytes(15, annotations) + pbBytes(17, pbString(6, "host-1"))
+        let subSpec = pbString(1, "image-generator") + pbString(2, "B5 Colorway 01 Oatmeal Sand")
+        let subOfBtwRaw = pbBytes(17, pbString(5, "btw-titled") + pbString(6, "btw-titled") + pbBytes(8, subSpec))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-btw-\(UUID().uuidString)")
+        let agDir = dir.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let ddl = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+            INSERT INTO conversation_parents VALUES ('btw-titled', 'host-1');
+            INSERT INTO conversation_parents VALUES ('btw-untitled', 'host-1');
+            INSERT INTO conversation_parents VALUES ('cyc-sq-a', 'cyc-sq-b');
+            INSERT INTO conversation_parents VALUES ('cyc-sq-b', 'cyc-sq-a');
+            """
+        #expect(sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK)
+
+        func insert(_ id: String, title: String, parent: String, raw: Data) {
+            var stmt: OpaquePointer?
+            let sql = "INSERT INTO conversation_summaries VALUES (?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?);"
+            #expect(sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK)
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(stmt, 1, id, -1, transient)
+            sqlite3_bind_text(stmt, 2, title, -1, transient)
+            sqlite3_bind_text(stmt, 3, parent, -1, transient)
+            _ = raw.withUnsafeBytes { buf in
+                sqlite3_bind_blob(stmt, 4, buf.baseAddress, Int32(buf.count), transient)
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+            sqlite3_finalize(stmt)
+        }
+
+        insert("host-1", title: "有机CMF设计", parent: "", raw: hostRaw)
+        insert("sub-of-btw", title: "", parent: "btw-titled", raw: subOfBtwRaw)
+        // Promoted `/btw`: has its own top-level conversation_summaries row and no conversation_parents entry.
+        insert("btw-promoted", title: "Promoted Standalone Title", parent: "", raw: Data())
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+
+        // Titled `/btw`: stays standalone (`rootParentId == nil`), gets real title, jumps to host + tab.
+        #expect(index.rootParentId(of: "btw-titled", in: dbURL) == nil)
+        let btwSummary = index.lookup(conversationId: "btw-titled", in: dbURL)
+        #expect(btwSummary?.isSideQuestion == true)
+        #expect(btwSummary?.sideQuestionParentId == "host-1")
+        #expect(btwSummary?.title == "B5 Color Expansion And Posters")
+        #expect(index.jumpTarget(of: "btw-titled", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: "B5 Color Expansion And Posters"
+        ))
+
+        // Untitled `/btw` (brand new before title generation): still jumps to its host conversation.
+        #expect(index.rootParentId(of: "btw-untitled", in: dbURL) == nil)
+        #expect(index.lookup(conversationId: "btw-untitled", in: dbURL)?.title == nil)
+        #expect(index.jumpTarget(of: "btw-untitled", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: nil
+        ))
+
+        // Annotation-only `/btw` (not in `conversation_parents` yet): still resolves title and host.
+        #expect(index.rootParentId(of: "btw-ann-only", in: dbURL) == nil)
+        #expect(index.jumpTarget(of: "btw-ann-only", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: "Annotation Only Side Question"
+        ))
+
+        // Subagent spawned by a `/btw` conversation folds under the `/btw` card, while jumping resolves
+        // all the way to the host sidebar conversation and the `/btw` tab.
+        #expect(index.rootParentId(of: "sub-of-btw", in: dbURL) == "btw-titled")
+        #expect(index.lookup(conversationId: "sub-of-btw", in: dbURL)?.title == "B5 Colorway 01 Oatmeal Sand")
+        #expect(index.jumpTarget(of: "sub-of-btw", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: "B5 Color Expansion And Posters"
+        ))
+
+        // Promoted `/btw` is now a normal top-level conversation and jumps directly to itself.
+        #expect(index.lookup(conversationId: "btw-promoted", in: dbURL)?.isSideQuestion == false)
+        #expect(index.jumpTarget(of: "btw-promoted", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "btw-promoted",
+            conversationTitle: "Promoted Standalone Title",
+            sideQuestionTitle: nil
+        ))
+
+        // Host itself jumps directly without touching side-question tabs.
+        #expect(index.jumpTarget(of: "host-1", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: nil
+        ))
+
+        // Cycle safety on `conversation_parents`.
+        let cyc = index.jumpTarget(of: "cyc-sq-a", in: dbURL)
+        #expect(cyc.conversationId == "cyc-sq-b" || cyc.conversationId == "cyc-sq-a")
+    }
 }

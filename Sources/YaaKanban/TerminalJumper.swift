@@ -15,7 +15,7 @@ struct TerminalJumper {
     enum Outcome { case activated(String), copied }
 
     @discardableResult
-    func jump(to s: SessionState, antigravityTarget: (id: String, title: String?)? = nil) -> Outcome {
+    func jump(to s: SessionState, antigravityTarget: AntigravityJumpTarget? = nil) -> Outcome {
         // The alert comes up once the click has returned (see `runLater`), and the jump goes ahead
         // once it is answered.
         if needsAccessibility(s), shouldAsk {
@@ -24,15 +24,17 @@ struct TerminalJumper {
             return .activated("")
         }
         if s.isAntigravityApp {
-            let targetId = antigravityTarget?.id ?? s.sessionId
-            let targetTitle = antigravityTarget?.title ?? s.peek?.title
+            let targetId = antigravityTarget?.conversationId ?? s.sessionId
+            let targetTitle = antigravityTarget?.conversationTitle ?? s.peek?.title
+            let sideQuestionTitle = antigravityTarget?.sideQuestionTitle
             if let app = Self.antigravityRunningApp(for: s) {
                 Self.activateAntigravity(app)
                 if Self.isEditor(app) {
                     EditorWindows.raise(pid: app.processIdentifier, project: s.projectName, agentsFirst: false)
                 } else if AXIsProcessTrusted() {
                     AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
-                                       conversationTitle: targetTitle, project: s.projectName).selectConversation()
+                                       conversationTitle: targetTitle, sideQuestionTitle: sideQuestionTitle,
+                                       project: s.projectName).selectConversation()
                 }
                 return .activated(app.localizedName ?? "Antigravity")
             }
@@ -44,7 +46,8 @@ struct TerminalJumper {
                 NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, _ in
                     guard let app, !isIDE, AXIsProcessTrusted() else { return }
                     AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
-                                       conversationTitle: targetTitle, project: project, attempts: 16).selectConversation()
+                                       conversationTitle: targetTitle, sideQuestionTitle: sideQuestionTitle,
+                                       project: project, attempts: 16).selectConversation()
                 }
                 return .activated("Antigravity")
             }
@@ -100,19 +103,21 @@ struct TerminalJumper {
     /// on the main thread when none of them could open the block.
     @discardableResult
     func resume(_ s: SessionState, resumeCommand: String? = nil, agentName: String? = nil,
-                antigravityTarget: (id: String, title: String?)? = nil,
+                antigravityTarget: AntigravityJumpTarget? = nil,
                 wave: [TerminalContext] = [], waveFailed: @escaping @MainActor () -> Void = {}) -> Outcome {
         let cmd = resumeCommand ?? s.resumeCommand
         if s.isAntigravityApp, cmd == nil {
-            let targetId = antigravityTarget?.id ?? s.sessionId
-            let targetTitle = antigravityTarget?.title ?? s.peek?.title
+            let targetId = antigravityTarget?.conversationId ?? s.sessionId
+            let targetTitle = antigravityTarget?.conversationTitle ?? s.peek?.title
+            let sideQuestionTitle = antigravityTarget?.sideQuestionTitle
             if let app = Self.antigravityRunningApp(for: s) {
                 Self.activateAntigravity(app)
                 if Self.isEditor(app) {
                     EditorWindows.raise(pid: app.processIdentifier, project: s.projectName, agentsFirst: false)
                 } else if AXIsProcessTrusted() {
                     AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
-                                       conversationTitle: targetTitle, project: s.projectName).selectConversation()
+                                       conversationTitle: targetTitle, sideQuestionTitle: sideQuestionTitle,
+                                       project: s.projectName).selectConversation()
                 }
                 return .activated(app.localizedName ?? "Antigravity")
             }
@@ -124,7 +129,8 @@ struct TerminalJumper {
                 NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, _ in
                     guard let app, !isIDE, AXIsProcessTrusted() else { return }
                     AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
-                                       conversationTitle: targetTitle, project: project, attempts: 16).selectConversation()
+                                       conversationTitle: targetTitle, sideQuestionTitle: sideQuestionTitle,
+                                       project: project, attempts: 16).selectConversation()
                 }
                 return .activated("Antigravity")
             }
@@ -679,11 +685,13 @@ struct AntigravityAdapter: Sendable {
     let pid: pid_t
     let conversationId: String
     let conversationTitle: String?
+    var sideQuestionTitle: String? = nil
     let project: String?
     var attempts: Int = 8
 
     func selectConversation() {
         let pid = pid, id = conversationId, title = conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sqTitle = sideQuestionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let project = project, maxAttempts = attempts
         DispatchQueue.global(qos: .userInitiated).async {
             let app = AXUIElementCreateApplication(pid)
@@ -694,6 +702,9 @@ struct AntigravityAdapter: Sendable {
                 let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
                 if let w = windows.first(where: { Self.windowShowsTitle($0, title: title) }) {
                     Self.raise(w, in: app)
+                    if let sqTitle, !sqTitle.isEmpty {
+                        Self.selectSideQuestionTab(in: w, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: true)
+                    }
                     return
                 }
             }
@@ -710,6 +721,9 @@ struct AntigravityAdapter: Sendable {
                         AXUIElementPerformAction(link, "AXScrollToVisible" as CFString)
                         usleep(30_000)
                         if AXUIElementPerformAction(link, kAXPressAction as CFString) == .success {
+                            if let sqTitle, !sqTitle.isEmpty {
+                                Self.selectSideQuestionTab(in: w, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: false)
+                            }
                             return
                         }
                     }
@@ -720,7 +734,10 @@ struct AntigravityAdapter: Sendable {
 
             // Fallback: conversation is hidden behind "Show more" / collapsed project / archived.
             // Open Antigravity's `⌘K` conversation picker and select the exact matching title.
-            if let title, !title.isEmpty, Self.openViaPicker(app: app, pid: pid, title: title) {
+            if let title, !title.isEmpty, let w = Self.openViaPicker(app: app, pid: pid, title: title) {
+                if let sqTitle, !sqTitle.isEmpty {
+                    Self.selectSideQuestionTab(in: w, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: false)
+                }
                 return
             }
 
@@ -744,8 +761,17 @@ struct AntigravityAdapter: Sendable {
 
     private static func windowShowsTitle(_ w: AXUIElement, title: String) -> Bool {
         guard let wt = attr(w, kAXTitleAttribute) as? String else { return false }
-        let lower = wt.lowercased(), needle = title.lowercased()
-        return lower == needle || lower.hasPrefix(needle + " - ")
+        let lower = wt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let needle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, !needle.isEmpty else { return false }
+        if lower == needle || lower.hasPrefix(needle + " - ") { return true }
+        // Antigravity truncates long macOS window titles with "..." (~25 chars + ellipsis).
+        let stem: Substring? = lower.hasSuffix("...") ? lower.dropLast(3)
+            : lower.hasSuffix("…") ? lower.dropLast(1) : nil
+        if let stem, stem.count >= 12 {
+            return needle.hasPrefix(stem) || (needle + " - ").hasPrefix(stem)
+        }
+        return false
     }
 
     private static func raise(_ w: AXUIElement, in app: AXUIElement) {
@@ -813,18 +839,19 @@ struct AntigravityAdapter: Sendable {
 
     /// Uses Antigravity's `⌘K` conversation picker (`conversations:<title>`) when a conversation is
     /// not mounted in the sidebar DOM. Always closes the picker with Escape if no exact match is pressed.
-    private static func openViaPicker(app: AXUIElement, pid: pid_t, title: String) -> Bool {
+    /// Returns the window where the conversation was opened, or `nil` on failure.
+    private static func openViaPicker(app: AXUIElement, pid: pid_t, title: String) -> AXUIElement? {
         // Wait briefly for `bringForward()` to make Antigravity frontmost.
         var front = false
         for _ in 0..<5 {
             if (attr(app, kAXFrontmostAttribute) as? Bool) == true { front = true; break }
             usleep(40_000)
         }
-        guard front else { return false }
+        guard front else { return nil }
 
         // Ensure a window is raised before sending ⌘K.
         let windows = (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
-        guard let window = windows.first else { return false }
+        guard let window = windows.first else { return nil }
         raise(window, in: app)
 
         // Open Antigravity's conversation picker via ⌘K (kVK_ANSI_K = 0x28).
@@ -838,12 +865,12 @@ struct AntigravityAdapter: Sendable {
                 break
             }
         }
-        guard let field else { return false }
+        guard let field else { return nil }
 
         let query = "conversations:\(title)"
         guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, query as CFString) == .success else {
             postKey(0x35, flags: [], to: pid)
-            return false
+            return nil
         }
 
         // Wait for search results (FTS / Redux cache) and click the exact title match inside the dialog.
@@ -857,7 +884,7 @@ struct AntigravityAdapter: Sendable {
                     if pressElementOrAncestor(match) {
                         usleep(120_000)
                         if focusedElement(of: app).map({ !CFEqual($0, field) }) ?? true {
-                            return true
+                            return window
                         }
                     }
                 }
@@ -865,7 +892,114 @@ struct AntigravityAdapter: Sendable {
         }
         // Leave Antigravity clean if nothing matched.
         postKey(0x35, flags: [], to: pid)
-        return false
+        return nil
+    }
+
+    /// Activates the `/btw` side-question tab (`agy-aux-tab`) inside the host conversation's right
+    /// side panel. Expands a collapsed side panel (`Toggle Side Panel`, `AXExpanded == false`) when
+    /// needed, and collapses it back if no matching tab exists there.
+    private static func selectSideQuestionTab(in window: AXUIElement, hostTitle: String?, sideQuestionTitle: String, alreadyOnHost: Bool) {
+        if !alreadyOnHost {
+            if let hostTitle, !hostTitle.isEmpty {
+                var navigated = false
+                for _ in 0..<10 {
+                    usleep(80_000)
+                    if windowShowsTitle(window, title: hostTitle) { navigated = true; break }
+                }
+                guard navigated else { return }
+            } else {
+                usleep(250_000)
+            }
+        }
+
+        let needle = sideQuestionTitle.lowercased()
+        var didExpand = false
+        for attempt in 0..<6 {
+            if attempt > 0 { usleep(100_000) }
+            var found: (button: AXUIElement, active: Bool)?
+            var toggleButton: AXUIElement?
+            var visited = 0
+            scanAuxPane(in: window, titleLower: needle, depth: 0, visited: &visited, found: &found, toggleButton: &toggleButton)
+
+            if let found {
+                if !found.active {
+                    AXUIElementPerformAction(found.button, kAXPressAction as CFString)
+                }
+                return
+            }
+            if !didExpand, attempt >= (alreadyOnHost ? 0 : 1), let toggle = toggleButton,
+               (attr(toggle, kAXEnabledAttribute) as? Bool) != false,
+               (attr(toggle, "AXExpanded") as? Bool) == false {
+                if AXUIElementPerformAction(toggle, kAXPressAction as CFString) == .success {
+                    didExpand = true
+                }
+            }
+        }
+
+        // If we expanded a collapsed side panel and still found no matching tab (e.g. tab was closed),
+        // restore the collapsed state cleanly.
+        if didExpand {
+            var unused: (button: AXUIElement, active: Bool)?
+            var toggleButton: AXUIElement?
+            var visited = 0
+            scanAuxPane(in: window, titleLower: needle, depth: 0, visited: &visited, found: &unused, toggleButton: &toggleButton)
+            if let toggle = toggleButton, (attr(toggle, "AXExpanded") as? Bool) == true {
+                AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+            }
+        }
+    }
+
+    private static func scanAuxPane(in e: AXUIElement, titleLower: String, depth: Int, visited: inout Int,
+                                    found: inout (button: AXUIElement, active: Bool)?,
+                                    toggleButton: inout AXUIElement?) {
+        guard depth <= 40, visited < 25_000, found == nil else { return }
+        visited += 1
+        let role = attr(e, kAXRoleAttribute) as? String
+        if let desc = attr(e, kAXDescriptionAttribute) as? String {
+            if desc == "Sidebar" { return }
+            if toggleButton == nil, role == (kAXButtonRole as String), desc == "Toggle Side Panel" {
+                toggleButton = e
+                return
+            }
+        }
+        if let cls = attr(e, "AXDOMClassList") as? [String], cls.contains("agy-aux-tab") {
+            let active = cls.contains("bg-secondary")
+            for child in children(e) {
+                guard (attr(child, kAXRoleAttribute) as? String) == (kAXButtonRole as String) else { continue }
+                if let label = auxTabLabel(child), label.lowercased() == titleLower {
+                    found = (child, active)
+                    return
+                }
+            }
+            return
+        }
+        if let role, leafRoles.contains(role) { return }
+        for child in children(e) {
+            scanAuxPane(in: child, titleLower: titleLower, depth: depth + 1, visited: &visited,
+                        found: &found, toggleButton: &toggleButton)
+            if found != nil { return }
+        }
+    }
+
+    private static func auxTabLabel(_ button: AXUIElement) -> String? {
+        for key in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let s = (attr(button, key) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                return s
+            }
+        }
+        return firstStaticText(in: button, depth: 0)
+    }
+
+    private static func firstStaticText(in e: AXUIElement, depth: Int) -> String? {
+        guard depth <= 4 else { return nil }
+        if (attr(e, kAXRoleAttribute) as? String) == (kAXStaticTextRole as String),
+           let s = (attr(e, kAXValueAttribute) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            return s
+        }
+        for child in children(e) {
+            if let s = firstStaticText(in: child, depth: depth + 1) { return s }
+        }
+        return nil
     }
 
     private static func focusedElement(of app: AXUIElement) -> AXUIElement? {

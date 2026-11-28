@@ -1382,14 +1382,11 @@ final class AppModel {
         }
     }
 
-    /// Resolves the top-level Antigravity conversation ID and real title to focus (even for an
-    /// orphaned subagent whose parent session isn't in `sessions` yet).
-    private func antigravityJumpTarget(for s: SessionState) -> (id: String, title: String?)? {
+    /// Resolves the top-level Antigravity conversation (and optional `/btw` side-question tab)
+    /// to focus in the desktop app.
+    private func antigravityJumpTarget(for s: SessionState) -> AntigravityJumpTarget? {
         guard s.agent == .antigravity else { return nil }
-        let targetId = antigravityIndex.rootParentId(for: s) ?? s.sessionId
-        let title = antigravityIndex.title(forConversationId: targetId, near: s)
-            ?? (targetId == s.sessionId ? s.peek?.title : nil)
-        return (targetId, title)
+        return antigravityIndex.jumpTarget(for: s)
     }
 
     // MARK: User actions

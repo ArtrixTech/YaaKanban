@@ -1,8 +1,22 @@
 # Devlog
 
-## fix(antigravity): fold workflow workers and label subagents
+## fix(antigravity): resolve btw side-question titles and parent+tab jumping
 
 `PENDING` | 2026-11-28
+
+- **Changes**:
+  - Extended `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) with `sideQuestionParentId` (`isSideQuestion`) and `AntigravityJumpTarget` (`conversationId`, `conversationTitle`, `sideQuestionTitle`): parses parent `raw_summary` field 15 (`ConversationAnnotations`: `f17` `side_question_cascade_ids`, `f18` `side_question_titles`) and reads the `conversation_parents` table in `conversation_summaries.db` (gracefully skipping if absent). Side questions keep `parentId == nil` (staying independent cards with their own status, review alerts, and folded subagents) while resolving their real `side_question_titles` and routing `jumpTarget(for:)` through both `parentId` and `sideQuestionParentId` to the host sidebar conversation.
+  - Updated `AppModel.antigravityJumpTarget(for:)` (`Sources/YaaKanban/AppModel.swift`) and `TerminalJumper` / `AntigravityAdapter` (`Sources/YaaKanban/TerminalJumper.swift`) to accept `AntigravityJumpTarget`, switch to the host conversation, wait for navigation, and select the matching `agy-aux-tab` button in the right side panel (expanding a collapsed `Toggle Side Panel` when `AXExpanded == false` and restoring it cleanly if the tab was closed). Also updated `windowShowsTitle` to match Antigravity's `...`-truncated macOS window titles.
+  - Added regression test `antigravitySideQuestionsResolveTitlesAndJumpTargets` in `Tests/YaaCoreTests/ReducerTests.swift` and updated `docs/spec.md` and `CHANGELOG.md`.
+- **Reason**: Antigravity stores `/btw` side-question cascades outside `conversation_summaries` (linking them via `conversation_parents` and parent `annotations.side_question_*`), with no `/c/<id>` sidebar link and excluded from `⌘K` conversation search (`NOT EXISTS (SELECT 1 FROM conversation_parents ...)`). Consequently `/btw` cards displayed raw prompts instead of their generated titles and failed to auto-switch when clicked.
+- **User feedback**: Reported Antigravity `btw` panel conversations showing independently without being able to auto-switch; confirmed preference to keep `btw` cards independent (preserving their own running/review state, notifications, and subagents) while fixing titles and auto-jumping to their host conversation and `btw` tab.
+- **Process**: Verified live `conversation_summaries.db` (`conversation_parents` + parent `raw_summary` field 15), `annotations/*.pbtxt`, `app_storage.json` (`aux-pane-v2-session` `sideQuestionView`), `language_server` proto descriptors, and live Antigravity AX tree (`agy-aux-tab` with active `bg-secondary`, `Toggle Side Panel` with `AXExpanded`). Built, tested, installed, and verified live against running `YaaKanban.app` and `history.sqlite`.
+- **Result**: Local `YaaKanban.app` rebuilt, signed, installed, and verified; `/btw` cards now show their real titles, keep their own subagents folded, and jump straight to their host conversation and side-question tab.
+- **Notes**: Promoted `/btw` conversations gain a `conversation_summaries` row and leave `conversation_parents`, so the annotation fallback intentionally skips any id already present in `conversation_summaries`.
+
+## fix(antigravity): fold workflow workers and label subagents
+
+`378c20c` | 2026-11-28
 
 - **Changes**:
   - Extended `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) to read `conversation_summaries.raw_summary` (keeping 6-column and 3-column schema fallbacks) with a minimal bounds-checked protobuf wire reader over `CascadeTrajectorySummary.trajectory_metadata` (field 17, `CortexTrajectoryMetadata`): resolves child parent IDs from `parent_conversation_id` (f5), `source_metadata.tool.conversation_id` (f12.f1.f1), `source_metadata.conversation_id` / `root_conversation_id` (f12.f4 / f12.f6), and non-self `root_conversation_id` (f6), and extracts concise subagent/worker labels from `source_metadata.tool.title` (f12.f1.f4), `subagent_spec.role` (f8.f2), or non-`self` `subagent_spec.type_name` (f8.f1) when SQLite `title` is empty.
