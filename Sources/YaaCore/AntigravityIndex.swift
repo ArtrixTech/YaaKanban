@@ -98,6 +98,16 @@ public final class AntigravityIndex {
         rootParentId(of: session.sessionId, in: Self.dbURL(for: session, home: home))
     }
 
+    /// Walks `parent_conversation_id` links for a raw Antigravity conversation UUID across
+    /// the known Antigravity flavor DBs when only the ID is known (e.g. from `ANTIGRAVITY_CONVERSATION_ID`).
+    public func rootParentId(ofConversationId id: String, home: URL = Paths.home()) -> String? {
+        for rel in [".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-ide"] {
+            let db = home.appendingPathComponent(rel).appendingPathComponent("conversation_summaries.db")
+            if let root = rootParentId(of: id, in: db) { return root }
+        }
+        return nil
+    }
+
     /// Resolves the top-level Antigravity conversation to focus for `session`, traversing both
     /// subagent (`parentId`) and `/btw` side-question (`sideQuestionParentId`) links.
     public func jumpTarget(for session: SessionState, home: URL = Paths.home()) -> AntigravityJumpTarget {

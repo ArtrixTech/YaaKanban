@@ -2090,8 +2090,103 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
     /// Cursor's hooks run in the editor, which also hosts the terminal the user typed `claude` in.
     @Test func editorHostingTheTerminalIsNotACaller() {
         let cursor = session(.cursor, "u", pid: 100)
+        let agy = session(.antigravity, "ag", pid: 100)
         let claude = session(.claudeCode, "c", pid: 300)
         #expect(CallerLink.caller(of: claude, ancestors: [200, 100], among: [cursor, claude]) == nil)
+        #expect(CallerLink.caller(of: claude, ancestors: [200, 100], among: [agy, claude]) == nil)
+    }
+
+    @Test func envCallerExtractsAntigravityConversationId() {
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "fd280ca6-5060-45c2-8ed2-723b7f5a31e4"
+        ]) == "antigravity:fd280ca6-5060-45c2-8ed2-723b7f5a31e4")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "  conv-1 \n"
+        ]) == "antigravity:conv-1")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-1"
+        ]) == nil)
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "0",
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-1"
+        ]) == nil)
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "   "
+        ]) == nil)
+    }
+
+    @Test func envCalledByAgentMarksForeignToolShellsWithoutSelfTrigger() {
+        #expect(CallerLink.envCalledByAgent(agent: .codex, environment: ["CLAUDECODE": "1"]))
+        #expect(!CallerLink.envCalledByAgent(agent: .claudeCode, environment: ["CLAUDECODE": "1"]))
+        #expect(CallerLink.envCalledByAgent(agent: .claudeCode, environment: ["ANTIGRAVITY_AGENT": "1"]))
+        #expect(CallerLink.envCalledByAgent(agent: .custom, environment: ["ANTIGRAVITY_AGENT": "1"]))
+        #expect(!CallerLink.envCalledByAgent(agent: .antigravity, environment: ["ANTIGRAVITY_AGENT": "1"]))
+        #expect(!CallerLink.envCalledByAgent(agent: .claudeCode, environment: [:]))
+    }
+
+    /// Antigravity invoking `claude -p` via `run_command` sets ANTIGRAVITY_AGENT=1 +
+    /// ANTIGRAVITY_CONVERSATION_ID, folding it under the Antigravity card even though `.antigravity`
+    /// is in `hosts` (so interactive terminals stay independent).
+    @Test func antigravityEnvCallerFoldsToolInvokedAgentAndAvoidsSelfParenting() {
+        let agy = session(.antigravity, "ag-main", pid: 100)
+        let claude = session(.claudeCode, "c1", pid: 300)
+        let agyChild = session(.antigravity, "ag-cli", pid: 350)
+
+        #expect(CallerLink.caller(of: claude, ancestors: [200, 100],
+                                  callerSessionId: "antigravity:ag-main",
+                                  among: [agy, claude]) == "antigravity:ag-main")
+        // Even when the parent Antigravity session hasn't reported hooks, the explicit caller still links.
+        #expect(CallerLink.caller(of: claude, ancestors: [],
+                                  callerSessionId: "antigravity:ag-main",
+                                  among: [claude]) == "antigravity:ag-main")
+        // Self-reference never links; another Antigravity session (e.g. `agy` CLI) does.
+        #expect(CallerLink.caller(of: agy, ancestors: [],
+                                  callerSessionId: "antigravity:ag-main",
+                                  among: [agy]) == nil)
+        #expect(CallerLink.caller(of: agyChild, ancestors: [200, 100],
+                                  callerSessionId: "antigravity:ag-main",
+                                  among: [agy, agyChild]) == "antigravity:ag-main")
+    }
+
+    /// A CLI agent invoked by an Antigravity subagent or workflow worker folds directly under the
+    /// root Antigravity card, while one invoked by a `/btw` side question folds under the side question.
+    @Test func envCallerWalksToRootFoldingParentAndHandlesChainsAndCycles() {
+        let root = session(.antigravity, "ag-root", pid: 100)
+        let sub = session(.antigravity, "ag-sub", pid: 100, parent: root.id)
+        let btw = session(.antigravity, "ag-btw", pid: 100, parent: nil)
+        let claude = session(.claudeCode, "c1", pid: 200, parent: root.id)
+        let codex = session(.codex, "x1", pid: 300)
+
+        // Subagent already linked in `sessions`.
+        #expect(CallerLink.caller(of: codex, ancestors: [250, 100],
+                                  callerSessionId: sub.id,
+                                  among: [root, sub, codex]) == root.id)
+        // Subagent not yet in `sessions`, resolved via DB callback.
+        #expect(CallerLink.caller(of: codex, ancestors: [],
+                                  callerSessionId: "antigravity:ag-worker",
+                                  among: [root, codex],
+                                  resolveParent: { $0 == "antigravity:ag-worker" ? root.id : nil }) == root.id)
+        // `/btw` side question stays top-level (`parentId == nil`), so its child folds under it.
+        #expect(CallerLink.caller(of: codex, ancestors: [],
+                                  callerSessionId: btw.id,
+                                  among: [root, btw, codex]) == btw.id)
+        // Chain: Antigravity -> claude -p (already folded under root) -> codex exec.
+        #expect(CallerLink.caller(of: codex, ancestors: [200, 100],
+                                  callerSessionId: root.id,
+                                  among: [root, claude, codex]) == root.id)
+        // Reverse chain: top-level Claude -> agy CLI (folded under Claude) -> codex exec (even reparented).
+        let claudeTop = session(.claudeCode, "c-top", pid: 50)
+        let agyFromClaude = session(.antigravity, "ag-sub-cli", pid: 120, parent: claudeTop.id)
+        #expect(CallerLink.caller(of: codex, ancestors: [],
+                                  callerSessionId: agyFromClaude.id,
+                                  among: [claudeTop, agyFromClaude, codex]) == claudeTop.id)
+        // Cycle guard never loops or returns self.
+        #expect(CallerLink.rootCaller(from: "antigravity:a", excluding: codex.id, among: [],
+                                      resolveParent: { $0 == "antigravity:a" ? "antigravity:b" : "antigravity:a" })
+                == "antigravity:b")
     }
 
     @Test func nearestLiveTopLevelCallerWins() {
@@ -2157,13 +2252,19 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(TerminalContext(environment: ["TERM_PROGRAM": "Tabby"]).isTabby)
     }
 
-    /// Spooled envelopes from before the field decode unchanged.
+    /// Spooled envelopes from before the field decode unchanged, and `callerSessionId` round-trips.
     @Test func envelopeWithoutAncestorsDecodes() throws {
         let old = HookEnvelope(agent: .codex, event: "Stop", payload: .object([:]))
         var json = try #require(JSONValue.parse(Wire.encode(old)))
-        if case .object(var o) = json { o["ancestorPids"] = nil; json = .object(o) }
+        if case .object(var o) = json { o["ancestorPids"] = nil; o["callerSessionId"] = nil; json = .object(o) }
         let back = Wire.decode(HookEnvelope.self, try JSONEncoder().encode(json))
-        #expect(back?.ancestorPids == nil && back?.agent == .codex)
+        #expect(back?.ancestorPids == nil && back?.callerSessionId == nil && back?.agent == .codex)
+
+        let tagged = HookEnvelope(agent: .claudeCode, event: "SessionStart", payload: .object([:]),
+                                  calledByAgent: true, callerSessionId: "antigravity:conv-42")
+        let decoded = Wire.decode(HookEnvelope.self, Wire.encode(tagged))
+        #expect(decoded?.calledByAgent == true)
+        #expect(decoded?.callerSessionId == "antigravity:conv-42")
     }
 }
 
@@ -2658,5 +2759,27 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         // Cycle safety on `conversation_parents`.
         let cyc = index.jumpTarget(of: "cyc-sq-a", in: dbURL)
         #expect(cyc.conversationId == "cyc-sq-b" || cyc.conversationId == "cyc-sq-a")
+    }
+
+    @Test func antigravityRootParentLookupByRawConversationIdChecksFlavorDBs() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-flavors-\(UUID().uuidString)")
+        let cliDir = tmp.appendingPathComponent(".gemini/antigravity-cli")
+        try FileManager.default.createDirectory(at: cliDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let dbURL = cliDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let sql = """
+            CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, parent_conversation_id TEXT);
+            INSERT INTO conversation_summaries VALUES ('cli-root', 'Root', '');
+            INSERT INTO conversation_summaries VALUES ('cli-sub', '', 'cli-root');
+            """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+        #expect(index.rootParentId(ofConversationId: "cli-sub", home: tmp) == "cli-root")
+        #expect(index.rootParentId(ofConversationId: "cli-root", home: tmp) == nil)
+        #expect(index.rootParentId(ofConversationId: "unknown", home: tmp) == nil)
     }
 }

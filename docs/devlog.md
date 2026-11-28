@@ -1,8 +1,23 @@
 # Devlog
 
-## fix(antigravity): resolve btw side-question titles and parent+tab jumping
+## fix(antigravity): fold tool-invoked CLI agents under calling conversation
 
 `PENDING` | 2026-11-28
+
+- **Changes**:
+  - Extended `HookEnvelope` (`Sources/YaaCore/Models.swift`) with optional backward-compatible `callerSessionId: String?` and added `CallerLink.envCaller(environment:)`, `CallerLink.envCalledByAgent(agent:environment:)`, and `CallerLink.rootCaller(from:excluding:among:resolveParent:)` (plus `callerSessionId` and `resolveParent` parameters on `CallerLink.caller`). Recognizes Antigravity's tool-shell environment (`ANTIGRAVITY_AGENT=1` + `ANTIGRAVITY_CONVERSATION_ID=<id>`) while keeping `.antigravity` in `CallerLink.hosts` so manually opened interactive terminals stay independent.
+  - Added `AntigravityIndex.rootParentId(ofConversationId:home:)` (`Sources/YaaCore/AntigravityIndex.swift`) to resolve raw Antigravity conversation UUIDs across `.gemini/antigravity`, `.gemini/antigravity-cli`, and `.gemini/antigravity-ide` DBs.
+  - Wired `CallerLink.envCaller` and `CallerLink.envCalledByAgent` into `Sources/yaak/main.swift`, and updated `AppModel.ingest` / `linkParent` (`Sources/YaaKanban/AppModel.swift`) to pass `callerSessionId` with `antigravityParentKey(forSessionKey:)` root resolution and `reparentChildren(of:to:)` flattening when a parent session later folds under a root.
+  - Added unit tests in `Tests/YaaCoreTests/ReducerTests.swift` (`CallerLinkTests` + `antigravityRootParentLookupByRawConversationIdChecksFlavorDBs`) and updated `docs/spec.md` and `CHANGELOG.md`.
+- **Reason**: Antigravity conversations invoking headless CLI agents (such as `claude -p` to call an MCP tool) showed up as standalone top-level Claude Code cards that turned into lingering `已验收` cards on `SessionEnd`, because `.antigravity` is in `CallerLink.hosts` and `yaak` only recognized `CLAUDECODE=1`.
+- **User feedback**: Asked what a `Call mcp__plaud__...` (`LY-Analysis` / `已验收` / `DONE`) card was, then approved optimizing YaaKanban to fold Antigravity tool-invoked CLI sessions under their calling conversation.
+- **Process**: Verified against live `history.sqlite` and Antigravity's `app.asar` (0 hits for `ANTIGRAVITY_AGENT` / `ANTIGRAVITY_CONVERSATION_ID`) and `language_server` (explicitly injects both only on agent tool shells). Verified with `make build`, `make test`, `make l10n`, isolated `YAAK_HOME` CLI hook spool test, and `make install`.
+- **Result**: Local `YaaKanban.app` rebuilt, signed, installed, and verified; CLI agents invoked by Antigravity now fold under the calling Antigravity card (and leave the board cleanly on exit) while interactive terminals remain top-level.
+- **Notes**: Existing ended `claude -p` cards recorded before this update already have `parentId = nil` in `history.sqlite` and can be dismissed normally; all future runs link automatically.
+
+## fix(antigravity): resolve btw side-question titles and parent+tab jumping
+
+`1fd4648` | 2026-11-28
 
 - **Changes**:
   - Extended `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) with `sideQuestionParentId` (`isSideQuestion`) and `AntigravityJumpTarget` (`conversationId`, `conversationTitle`, `sideQuestionTitle`): parses parent `raw_summary` field 15 (`ConversationAnnotations`: `f17` `side_question_cascade_ids`, `f18` `side_question_titles`) and reads the `conversation_parents` table in `conversation_summaries.db` (gracefully skipping if absent). Side questions keep `parentId == nil` (staying independent cards with their own status, review alerts, and folded subagents) while resolving their real `side_question_titles` and routing `jumpTarget(for:)` through both `parentId` and `sideQuestionParentId` to the host sidebar conversation.

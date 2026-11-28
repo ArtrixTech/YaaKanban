@@ -121,9 +121,14 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
     /// Parents of `agentPid`, nearest first, taken while the hook ran (a one-shot agent may be gone
     /// by the time the app reads it). An agent among them called this one as a tool.
     public var ancestorPids: [Int32]?
-    /// The agent runs in a shell another agent opened (Claude Code sets `CLAUDECODE=1` for its
-    /// tools). Holds when the caller is no longer among `ancestorPids` (`nohup … &` reparents).
+    /// The agent runs in a shell another agent opened (Claude Code sets `CLAUDECODE=1`,
+    /// Antigravity sets `ANTIGRAVITY_AGENT=1` for its tools). Holds when the caller is no longer
+    /// among `ancestorPids` (`nohup … &` reparents).
     public var calledByAgent: Bool?
+    /// Session key of the calling agent explicitly named in the tool shell's environment (e.g.
+    /// Antigravity's `ANTIGRAVITY_CONVERSATION_ID`), distinguishing tool-launched CLIs from
+    /// interactive terminals opened by the user inside the same app.
+    public var callerSessionId: String?
     /// Slug identifying which user-defined agent sent the event when `agent == .custom`.
     public var customAgentId: String?
     /// Protocol format override for `.custom` envelopes (`generic` or `claude`).
@@ -131,7 +136,7 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
 
     public init(agent: AgentKind, event: String, receivedAt: Date = Date(), agentPid: Int32? = nil,
                 cwd: String? = nil, terminal: TerminalContext = TerminalContext(), payload: JSONValue = .null,
-                ancestorPids: [Int32]? = nil, calledByAgent: Bool? = nil,
+                ancestorPids: [Int32]? = nil, calledByAgent: Bool? = nil, callerSessionId: String? = nil,
                 customAgentId: String? = nil, customFormat: CustomAgentProtocol? = nil) {
         self.agent = agent
         self.event = event
@@ -142,29 +147,72 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         self.payload = payload
         self.ancestorPids = ancestorPids
         self.calledByAgent = calledByAgent
+        self.callerSessionId = callerSessionId
         self.customAgentId = customAgentId
         self.customFormat = customFormat
     }
 }
 
-/// Agents run as tools of another agent (Claude running `codex exec` through Bash): the caller is a
-/// session whose agent process is an ancestor of this one's.
+/// Agents run as tools of another agent (Claude running `codex exec` through Bash, or Antigravity
+/// running `claude -p` through `run_command`): the caller is a session whose agent process is an
+/// ancestor of this one's, or the session explicitly named by the spawning agent's tool environment.
 public enum CallerLink {
     /// Agents whose hook process is an editor or app that also hosts its terminals; an agent started
     /// in such a terminal by hand is not called by them.
     static let hosts: Set<AgentKind> = [.cursor, .windsurf, .antigravity]
 
-    /// Key of the session that called `s`, the nearest ancestor first; nil when it was not called.
-    public static func caller(of s: SessionState, ancestors: [Int32], among sessions: some Collection<SessionState>) -> String? {
-        guard !ancestors.isEmpty else { return nil }
-        let callers = sessions.filter {
-            $0.id != s.id && $0.parentId == nil && $0.status != .ended && !hosts.contains($0.agent) && $0.agentPid != nil
+    /// Caller session key explicitly named by the spawning agent's tool environment, if any.
+    /// Antigravity injects `ANTIGRAVITY_AGENT=1` and `ANTIGRAVITY_CONVERSATION_ID=<id>` only on
+    /// agent tool shells, not on interactive terminals opened by the user.
+    public static func envCaller(environment env: [String: String]) -> String? {
+        guard env["ANTIGRAVITY_AGENT"] == "1",
+              let raw = env["ANTIGRAVITY_CONVERSATION_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return SessionState.key(.antigravity, raw)
+    }
+
+    /// Whether the process environment marks this hook as running inside another agent's tool shell.
+    public static func envCalledByAgent(agent: AgentKind, environment env: [String: String]) -> Bool {
+        // Claude Code's own hooks see CLAUDECODE=1 too: it is set for every child.
+        if agent != .claudeCode && env["CLAUDECODE"] == "1" { return true }
+        if agent != .antigravity && env["ANTIGRAVITY_AGENT"] == "1" { return true }
+        return false
+    }
+
+    /// Key of the top-level session that called `s`, or nil when it was not called.
+    /// Prefers a live non-host ancestor process (nearest first); falls back to an explicit
+    /// environment caller (`callerSessionId`), walking parent links up to the root folding session.
+    public static func caller(of s: SessionState, ancestors: [Int32], callerSessionId: String? = nil,
+                              among sessions: some Collection<SessionState>,
+                              resolveParent: (String) -> String? = { _ in nil }) -> String? {
+        if !ancestors.isEmpty {
+            let callers = sessions.filter {
+                $0.id != s.id && $0.parentId == nil && $0.status != .ended && !hosts.contains($0.agent) && $0.agentPid != nil
+            }
+            for pid in ancestors where pid != s.agentPid {
+                // One process may host several sessions (after `/clear`); the latest one is calling.
+                if let c = callers.filter({ $0.agentPid == pid }).max(by: { $0.lastEventAt < $1.lastEventAt }) { return c.id }
+            }
         }
-        for pid in ancestors where pid != s.agentPid {
-            // One process may host several sessions (after `/clear`); the latest one is calling.
-            if let c = callers.filter({ $0.agentPid == pid }).max(by: { $0.lastEventAt < $1.lastEventAt }) { return c.id }
+        guard let raw = callerSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw != s.id else { return nil }
+        return rootCaller(from: raw, excluding: s.id, among: sessions, resolveParent: resolveParent)
+    }
+
+    /// Follows existing `parentId` links (in `sessions` or via `resolveParent`) up to the root
+    /// folding session, stopping on cycles or self-references.
+    public static func rootCaller(from start: String, excluding selfId: String,
+                                  among sessions: some Collection<SessionState>,
+                                  resolveParent: (String) -> String? = { _ in nil }) -> String? {
+        let byId = Dictionary(sessions.map { ($0.id, $0) }) { _, newest in newest }
+        var cur = start
+        var seen: Set<String> = [selfId, cur]
+        for _ in 0..<8 {
+            let next = byId[cur]?.parentId ?? resolveParent(cur)
+            guard let next, !next.isEmpty, seen.insert(next).inserted else { break }
+            cur = next
         }
-        return nil
+        return cur == selfId ? nil : cur
     }
 }
 

@@ -758,6 +758,7 @@ final class AppModel {
         for ev in Normalizer.normalize(env) {
             if case .backgroundStart = ev.kind, ev.agent == .claudeCode, !settings.claudeBackgroundAgents { continue }
             let sessionKey = SessionState.key(ev.agent, ev.sessionId, customAgentId: ev.customAgentId)
+            let hadParent = sessions[sessionKey]?.parentId != nil
             var scheduleAntigravityRecheck = false
             key = update(sessionKey, alert: alert) { old in
                 var base = old
@@ -796,8 +797,13 @@ final class AppModel {
                 }
                 var s = SessionReducer.apply(ev, to: base)
                 // Another agent started it as a tool: it works for that one, from its first turn on.
-                if s.parentId == nil, old?.turns.isEmpty ?? true, let pids = env.ancestorPids {
-                    s.parentId = CallerLink.caller(of: s, ancestors: pids, among: sessions.values)
+                if s.parentId == nil, old?.turns.isEmpty ?? true {
+                    s.parentId = CallerLink.caller(
+                        of: s,
+                        ancestors: env.ancestorPids ?? [],
+                        callerSessionId: env.callerSessionId,
+                        among: sessions.values
+                    ) { self.antigravityParentKey(forSessionKey: $0) }
                 }
                 if s.agent == .antigravity {
                     if s.parentId == nil, let root = antigravityIndex.rootParentId(for: s), root != s.sessionId {
@@ -809,8 +815,13 @@ final class AppModel {
                         s.peek = peek
                     }
                 }
-                if env.calledByAgent == true { s.calledByAgent = true }
+                if env.calledByAgent == true || (env.callerSessionId != nil && env.callerSessionId != s.id) {
+                    s.calledByAgent = true
+                }
                 return s
+            }
+            if !hadParent, let pk = sessions[sessionKey]?.parentId {
+                reparentChildren(of: sessionKey, to: pk)
             }
             if scheduleAntigravityRecheck {
                 // If `Stop` raced `conversation_summaries.db` flipping `not_fully_idle` to 0 on a
@@ -1329,6 +1340,7 @@ final class AppModel {
                 s.parentId = pk
                 return s
             }
+            reparentChildren(of: key, to: pk)
         case .antigravity:
             // O(1) lookup against the mtime-cached `conversation_summaries.db` index; don't cache
             // negative results in `linkChecked` so a row whose metadata lands after its initial
@@ -1340,8 +1352,36 @@ final class AppModel {
                 s.parentId = pk
                 return s
             }
+            reparentChildren(of: key, to: pk)
         default:
             return
+        }
+    }
+
+    /// Resolves an Antigravity session key (`antigravity:<uuid>`) to its root folding parent key
+    /// via `conversation_summaries.db`, so CLI agents launched by an Antigravity subagent or
+    /// workflow worker fold directly under the visible top-level card.
+    private func antigravityParentKey(forSessionKey key: String) -> String? {
+        let prefix = "\(AgentKind.antigravity.rawValue):"
+        guard key.hasPrefix(prefix) else { return nil }
+        let convId = String(key.dropFirst(prefix.count))
+        guard !convId.isEmpty else { return nil }
+        let root = sessions[key].flatMap { antigravityIndex.rootParentId(for: $0) }
+            ?? antigravityIndex.rootParentId(ofConversationId: convId)
+        guard let root, root != convId else { return nil }
+        return SessionState.key(.antigravity, root)
+    }
+
+    /// Keeps sub-agent nesting one level deep when a session that already had children is itself
+    /// folded under a root parent (e.g. an Antigravity subagent that ran `claude -p`).
+    private func reparentChildren(of oldParent: String, to rootParent: String) {
+        guard oldParent != rootParent else { return }
+        for child in sessions.values where child.parentId == oldParent && child.id != rootParent {
+            update(child.id, alert: false) { s in
+                guard var s, s.parentId == oldParent else { return nil }
+                s.parentId = rootParent
+                return s
+            }
         }
     }
 

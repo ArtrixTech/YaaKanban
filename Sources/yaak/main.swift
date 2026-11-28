@@ -177,12 +177,14 @@ func runHook(agent: AgentKind, event: String) -> Never {
     // those of whichever pane happened to start the daemon, not where the job is shown.
     let terminal = env["CLAUDE_CODE_SESSION_KIND"] == "bg" ? TerminalContext()
         : TerminalContext(environment: env, tty: pid.flatMap(ProcessUtil.tty(of:)))
+    let callerSessionId = CallerLink.envCaller(environment: env)
+    let calledByAgent = CallerLink.envCalledByAgent(agent: agent, environment: env)
     let envelope = HookEnvelope(agent: agent, event: event, receivedAt: at, agentPid: pid,
                                 cwd: option("--cwd") ?? FileManager.default.currentDirectoryPath,
                                 terminal: terminal, payload: payload,
                                 ancestorPids: pid.map { ProcessUtil.ancestors(of: $0) },
-                                // Claude Code's own hooks see the variable too: it is set for every child.
-                                calledByAgent: agent != .claudeCode && env["CLAUDECODE"] == "1" ? true : nil,
+                                calledByAgent: calledByAgent ? true : nil,
+                                callerSessionId: callerSessionId,
                                 customAgentId: customId,
                                 customFormat: customFormat)
 
