@@ -2284,3 +2284,19 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(s.status == .running && s.turns[1].endedAt == nil && s.turns[1].interrupted == nil)
     }
 }
+
+@Suite struct AntigravityJumpTests {
+    @Test func conversationLinkURLMatching() {
+        let id = "7cbd051c-98ad-4df3-9a27-e54d3c835784"
+        #expect(SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)", conversationId: id))
+        #expect(SessionState.matchesAntigravityURL("https://127.0.0.1:54321/c/\(id)?focused=1", conversationId: id))
+        #expect(SessionState.matchesAntigravityURL("/c/\(id)", conversationId: id))
+        #expect(SessionState.matchesAntigravityURL("http://127.0.0.1:54321/#/c/\(id)", conversationId: id))
+        #expect(SessionState.matchesAntigravityURL("http://127.0.0.1:54321/app/c/\(id)", conversationId: id))
+        #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)/extra", conversationId: id))
+        #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/other-id", conversationId: id))
+        #expect(!SessionState.matchesAntigravityURL("conversation://\(id)", conversationId: id))
+        #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)", conversationId: ""))
+        #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)", conversationId: "a/b"))
+    }
+}

@@ -79,53 +79,37 @@ extension SettingsView {
                     .buttonStyle(.action(.ghost, size: .small))
                 }
             }
-            GroupSection(title: Text("Built-in agents"),
-                         footer: Text("Once installed, the agent sends session status and approval requests to YaaKanban through hooks.")) {
+            VStack(alignment: .leading, spacing: Space.m) {
+                Text("Built-in agents").font(.ui(.body, .semibold)).padding(.leading, Space.xs)
                 // Only agents found on this Mac (or with our hooks still in place) are listed.
                 let found = Integrations.all.map { ($0, $0.status(home: Paths.home(), yaak: Self.yaak)) }
                     .filter { $0.1 != .notDetected }
                 if found.isEmpty {
-                    Text("No supported agents found. Install one, then reopen Settings.")
-                        .font(.ui(.callout)).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(Row.padding)
-                }
-                ForEach(found, id: \.0.agent) { i, status in agentRow(i, status) }
+                    GroupCard {
+                        Text("No supported agents found. Install one, then reopen Settings.")
+                            .font(.ui(.callout)).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(Row.padding)
+                    }
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: Space.l, alignment: .top)], spacing: Space.l) {
+                        ForEach(found, id: \.0.agent) { i, status in
+                            AgentCard(integration: i, status: status) { apply(i, install: $0) }
+                        }
+                    }
                     .id(refresh)
-                message
+                }
+                if let integrationMessage = model.integrationMessage {
+                    Text(integrationMessage).font(.ui(.footnote)).foregroundStyle(.secondary).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, Space.xs)
+                }
+                Text("Once installed, the agent sends session status and approval requests to YaaKanban through hooks.")
+                    .font(.ui(.footnote)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, Space.xs)
             }
             CustomAgentsSection()
         }
-    }
-
-    private func agentRow(_ i: any Integration, _ status: IntegrationStatus) -> some View {
-        VStack(alignment: .leading, spacing: Space.m) {
-            HStack(spacing: Space.l) {
-                LogoTile(agent: i.agent)
-                Text(i.agent.displayName).font(.ui(.body, .medium))
-                Spacer(minLength: Space.m)
-                StatusBadge(status: status)
-                switch status {
-                case .outdated:
-                    Button("Update") { apply(i, install: true) }.buttonStyle(.action(.primary, size: .small))
-                case .installed, .needsAuthorization:
-                    Button("Uninstall") { apply(i, install: false) }.buttonStyle(.action(.secondary, size: .small))
-                case .notInstalled:
-                    Button("Install") { apply(i, install: true) }.buttonStyle(.action(.primary, size: .small))
-                case .notDetected:
-                    EmptyView()
-                }
-                if status == .outdated {
-                    Button("Uninstall") { apply(i, install: false) }.buttonStyle(.action(.ghost, size: .small))
-                }
-            }
-            if status == .needsAuthorization {
-                AuthorizationSteps(integration: i).padding(.leading, 32 + Space.l)
-            } else if let note = i.postInstallNote {
-                Text(note).font(.ui(.footnote)).foregroundStyle(.secondary).padding(.leading, 32 + Space.l)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.horizontal, Row.padding).padding(.vertical, Space.l)
     }
 
     /// The outcome of the last install, uninstall or login-item change, selectable for copying.
@@ -436,6 +420,59 @@ struct AuthorizationSteps: View {
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+/// A compact block for one built-in agent in Settings › Agent integrations.
+private struct AgentCard: View {
+    let integration: any Integration
+    let status: IntegrationStatus
+    let onApply: (Bool) -> Void
+    @State private var hover = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Space.m) {
+                LogoTile(agent: integration.agent, size: 28)
+                Text(integration.agent.displayName)
+                    .font(.ui(.body, .medium))
+                    .lineLimit(1)
+            }
+            if status == .needsAuthorization {
+                AuthorizationSteps(integration: integration)
+                    .padding(.top, Space.m)
+            } else if let note = integration.postInstallNote {
+                Text(note)
+                    .font(.ui(.footnote))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, Space.m)
+            }
+            Spacer(minLength: Space.l)
+            HStack(spacing: Space.xs) {
+                StatusBadge(status: status)
+                Spacer(minLength: Space.xs)
+                if status == .outdated {
+                    Button("Uninstall") { onApply(false) }.buttonStyle(.action(.ghost, size: .small))
+                }
+                switch status {
+                case .outdated:
+                    Button("Update") { onApply(true) }.buttonStyle(.action(.primary, size: .small))
+                case .installed, .needsAuthorization:
+                    Button("Uninstall") { onApply(false) }.buttonStyle(.action(.secondary, size: .small))
+                case .notInstalled:
+                    Button("Install") { onApply(true) }.buttonStyle(.action(.primary, size: .small))
+                case .notDetected:
+                    EmptyView()
+                }
+            }
+        }
+        .padding(Space.l)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .surface(shape, fill: hover ? Fill.cardHover : Fill.card)
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.12), value: hover)
     }
 }
 

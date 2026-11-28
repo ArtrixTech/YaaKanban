@@ -29,6 +29,9 @@ struct TerminalJumper {
                 EditorWindows.raise(pid: app.processIdentifier, project: s.projectName, agentsFirst: false)
             } else {
                 app.bringForward()
+                if AXIsProcessTrusted() {
+                    AntigravityAdapter(pid: app.processIdentifier, conversationId: s.sessionId, project: s.projectName).selectConversation()
+                }
             }
             return .activated(app.localizedName ?? "Antigravity")
         }
@@ -85,9 +88,28 @@ struct TerminalJumper {
     func resume(_ s: SessionState, resumeCommand: String? = nil, agentName: String? = nil,
                 wave: [TerminalContext] = [], waveFailed: @escaping @MainActor () -> Void = {}) -> Outcome {
         let cmd = resumeCommand ?? s.resumeCommand
-        if s.isAntigravityApp, cmd == nil, let appURL = Self.antigravityAppURL(for: s) {
-            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
-            return .activated("Antigravity")
+        if s.isAntigravityApp, cmd == nil {
+            if let app = Self.antigravityRunningApp(for: s) {
+                if Self.isEditor(app) {
+                    app.activate()
+                    EditorWindows.raise(pid: app.processIdentifier, project: s.projectName, agentsFirst: false)
+                } else {
+                    app.bringForward()
+                    if AXIsProcessTrusted() {
+                        AntigravityAdapter(pid: app.processIdentifier, conversationId: s.sessionId, project: s.projectName).selectConversation()
+                    }
+                }
+                return .activated(app.localizedName ?? "Antigravity")
+            }
+            if let appURL = Self.antigravityAppURL(for: s) {
+                let sid = s.sessionId, project = s.projectName
+                let isIDE = Self.antigravityBundleId(for: s) == Self.antigravityIDEBundleId
+                NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration()) { app, _ in
+                    guard let app, !isIDE, AXIsProcessTrusted() else { return }
+                    AntigravityAdapter(pid: app.processIdentifier, conversationId: sid, project: project, attempts: 16).selectConversation()
+                }
+                return .activated("Antigravity")
+            }
         }
         // The Codex app keeps the thread; opening it is resuming it.
         guard let t = s.terminal, t.termProgram != nil || t.isWave, let cmd else {
@@ -135,10 +157,10 @@ struct TerminalJumper {
     private static var askedThisLaunch = false
     private var shouldAsk: Bool { !AXIsProcessTrusted() && !settings.accessibilityDeclined && !Self.askedThisLaunch }
 
-    /// Whether this jump would use Accessibility: a Wave or Tabby tab, or an editor's project window.
+    /// Whether this jump would use Accessibility: a Wave or Tabby tab, an Antigravity conversation, or an editor's project window.
     private func needsAccessibility(_ s: SessionState) -> Bool {
         if s.isAntigravityApp {
-            return Self.antigravityRunningApp(for: s).map(Self.isEditor) ?? false
+            return Self.antigravityRunningApp(for: s) != nil
         }
         if let t = s.terminal, t.isWave {
             return settings.waveTabSwitching && t.waveTabId != nil
@@ -607,6 +629,93 @@ struct TabbyTabBar {
     private func classes(_ e: AXUIElement) -> [String] { (attr(e, "AXDOMClassList") as? [String]) ?? [] }
 
     private func attr(_ e: AXUIElement, _ name: String) -> AnyObject? {
+        var v: AnyObject?
+        return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v : nil
+    }
+}
+
+/// Antigravity Desktop App: Electron app without a conversation deep-link URL scheme. Its sidebar
+/// renders each conversation as an `<a href="/c/<conversationId>">` link, which Electron exposes as
+/// an `AXLink` with `AXURL` once `AXManualAccessibility` is enabled. Pressing that link switches
+/// directly to the conversation.
+struct AntigravityAdapter: Sendable {
+    let pid: pid_t
+    let conversationId: String
+    let project: String?
+    var attempts: Int = 8
+
+    func selectConversation() {
+        let pid = pid, id = conversationId, project = project, maxAttempts = attempts
+        DispatchQueue.global(qos: .userInitiated).async {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            var sawLinksOnPriorAttempt = false
+            for attempt in 0..<maxAttempts {
+                if attempt > 0 { usleep(200_000) }
+                let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+                var sawLinks = false
+                for w in windows {
+                    var visited = 0
+                    if let link = Self.findLink(in: w, id: id, depth: 0, visited: &visited, sawLinks: &sawLinks) {
+                        AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                        AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                        if AXUIElementPerformAction(link, kAXPressAction as CFString) == .success {
+                            return
+                        }
+                    }
+                }
+                // Once the web view's AX tree is populated with links, give it at most one retry
+                // before falling back to raising the window matching the project title.
+                if sawLinksOnPriorAttempt { break }
+                sawLinksOnPriorAttempt = sawLinks
+            }
+            if let project {
+                let windows = (Self.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+                if let w = windows.first(where: { (Self.attr($0, kAXTitleAttribute) as? String)?.localizedCaseInsensitiveContains(project) == true }) {
+                    AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                    AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                }
+            }
+        }
+    }
+
+    private static let maxDepth = 48
+    private static let maxNodes = 15_000
+    private static let leafRoles: Set<String> = [
+        kAXStaticTextRole as String, kAXImageRole as String,
+        kAXTextFieldRole as String, kAXTextAreaRole as String,
+    ]
+
+    private static func findLink(in e: AXUIElement, id: String, depth: Int, visited: inout Int, sawLinks: inout Bool) -> AXUIElement? {
+        guard depth <= maxDepth, visited < maxNodes else { return nil }
+        visited += 1
+        let role = attr(e, kAXRoleAttribute) as? String
+        if role == "AXLink" {
+            sawLinks = true
+            let raw: String? = (attr(e, kAXURLAttribute) as? URL)?.absoluteString
+                ?? (attr(e, kAXURLAttribute) as? NSURL)?.absoluteString
+                ?? (attr(e, kAXURLAttribute) as? String)
+            if let raw, SessionState.matchesAntigravityURL(raw, conversationId: id) {
+                return e
+            }
+            return nil
+        }
+        if let role, leafRoles.contains(role) { return nil }
+        for child in children(e) {
+            if let hit = findLink(in: child, id: id, depth: depth + 1, visited: &visited, sawLinks: &sawLinks) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private static func children(_ e: AXUIElement) -> [AXUIElement] {
+        (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    }
+
+    private static func attr(_ e: AXUIElement, _ name: String) -> AnyObject? {
         var v: AnyObject?
         return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v : nil
     }

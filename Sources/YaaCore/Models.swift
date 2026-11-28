@@ -492,6 +492,23 @@ public struct SessionState: Codable, Equatable, Identifiable, Sendable {
         return terminal?.termProgram == nil && terminal?.isWave != true
     }
 
+    /// Whether a link URL (such as an Accessibility `AXURL` from Antigravity's sidebar) points to
+    /// conversation `id` (`/c/<id>`).
+    public static func matchesAntigravityURL(_ raw: String, conversationId id: String) -> Bool {
+        guard !id.isEmpty, !id.contains("/"), !id.contains("?"), !id.contains("#") else { return false }
+        func matchesPath(_ s: String) -> Bool {
+            let path = s.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: { $0 == "?" || $0 == "#" })[0]
+            let comps = path.split(separator: "/")
+            guard comps.count >= 2 else { return false }
+            return comps[comps.count - 2] == "c" && comps[comps.count - 1] == id
+        }
+        if let url = URL(string: raw) {
+            if matchesPath(url.path) { return true }
+            if let frag = url.fragment, matchesPath(frag) { return true }
+        }
+        return matchesPath(raw)
+    }
+
     /// How long an ended session keeps its Wave token, so it can be resumed in its tab.
     public static let waveTokenTTL: TimeInterval = 24 * 3600
 

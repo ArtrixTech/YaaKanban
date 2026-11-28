@@ -1,8 +1,22 @@
 # Devlog
 
-## feat(antigravity): add Antigravity support and new-agent hook reminder
+## feat(antigravity): add logo, Settings grid, and conversation jump
 
 `PENDING` | 2026-11-28
+
+- **Changes**:
+  - Added the official Antigravity monochrome vector icon (`Resources/AgentIcons/antigravity.svg`, extracted from Antigravity's app bundle with `viewBox="10 10 160 160"` to match sibling agent icon optical weight).
+  - Replaced the single-column Built-in agents list in `Sources/YaaKanban/SettingsPage.swift` with a responsive 2-column card grid (`LazyVGrid` + `AgentCard`, equalized row heights, aligned status/action footer, no nested `GroupCard`).
+  - Added direct Antigravity conversation jumping (`AntigravityAdapter` in `Sources/YaaKanban/TerminalJumper.swift` and `SessionState.matchesAntigravityURL` in `Sources/YaaCore/Models.swift` + `AntigravityJumpTests` in `Tests/YaaCoreTests/ReducerTests.swift`): activates Antigravity, enables `AXManualAccessibility`, locates the sidebar `<a href="/c/<conversationId>">` `AXLink` via `kAXURLAttribute`, raises its window and performs `kAXPressAction` (falling back to window-title match on project name or app focus when Accessibility is unavailable). Updated `CHANGELOG.md` and `docs/spec.md`.
+- **Reason**: Settings › Built-in agents took excessive vertical space as single rows, Antigravity still used an SF Symbol fallback instead of its real logo, and Antigravity Desktop exposes no conversation deep-link URL scheme so clicking a finished Antigravity card only brought the app forward without switching conversations.
+- **User feedback**: "这里一行一个 agent 太占空间了，你直接拆成一个block 状的一个样子，然后一行放两个左右，然后变成一个 grid 的这种感觉，然后 Anti Gravity 的 logo 需要换成真实的 Anti Gravity 的 logo"; "还有一个问题，我发现现在点击 Anti Gravity 的已经完成的这个部分没有办法跳转到对应的对话上面去。"
+- **Process**: Verified Antigravity 2.36.0's `dist/main.js`, `dist/preload.js`, and embedded Hub UI `main.js` to confirm `antigravity://` only handles OAuth/marketplace/teleport/home links while every sidebar row renders an unvirtualized `<a href="/c/<cascadeId>">` (`ButtonLink`). Verified rendered `settings.png` via `yaak snapshot` (2-column grid alignment and Antigravity icon across Settings and sidebar cards), ran `impeccable detect --json --scope layout` (0 findings), `make build` (0 new warnings), `make test` (293 tests / 49 suites), `make l10n` (521 keys / 0 problems across 9 locales), and `make install`.
+- **Result**: Local `YaaKanban.app` rebuilt, signed, and installed with the 2-column Settings grid, official Antigravity logo, and Accessibility-driven conversation switching.
+- **Notes**: Antigravity conversation switching relies on the conversation row being present in the DOM (e.g. visible sidebar or history) and macOS Accessibility permission granted to YaaKanban (same requirement as Wave/Tabby tab switching); when the link isn't present it falls back to matching the window title / activating Antigravity.
+
+## feat(antigravity): add Antigravity support and new-agent hook reminder
+
+`1a51f23` | 2026-11-28
 
 - **Changes**:
   - **Antigravity integration**: Added `AgentKind.antigravity`, `AntigravityIntegration` (`Sources/YaaIntegrations/Antigravity.swift`, managing top-level `"yaakanban"` entry in `~/.gemini/config/hooks.json` with flat arrays for `SessionStart`/`PreInvocation`/`Stop`, `"*"` matcher-grouped arrays for `PreToolUse`/`PostToolUse`, `enabled: false` `.needsAuthorization` check, foreign hook preservation, and bare `~/.gemini` exclusion), protojson stdout replies in `yaak hook antigravity` (`{"decision":"allow"}` for `PreToolUse`/`Stop`, `{}` otherwise), `AgentEvent.Kind.invocationStart` for multi-step `PreInvocation` turns, `Normalizer.antigravitySchema` (`ask_question`/`ask_permission` -> `.needsInput`, `USER_CANCELED` -> `.interrupted`, ignoring `~/.gemini/config` fallback cwd), PascalCase tool summaries & `ToolKind` mapping, `TranscriptTally.Format.antigravity` (`PLANNER_RESPONSE` uncached+cached tokens and reply extraction), `isAntigravityApp` routing in `TerminalJumper` (app activation vs `agy --conversation <id>` CLI resume), and `CallerLink.hosts` support.
