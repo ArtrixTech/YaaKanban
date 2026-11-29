@@ -40,7 +40,8 @@ struct TerminalJumper {
         }
         // The app the agent runs under: Cursor's own agent has no terminal at all, and an editor's
         // built-in terminal says TERM_PROGRAM=vscode whether it is VS Code or Cursor.
-        if let app = s.agentPid.flatMap(Self.hostApp(of:))
+        if let app = Self.codexRunningApp(for: s)
+            ?? s.agentPid.flatMap(Self.hostApp(of:))
             ?? s.terminal?.termProgram.flatMap(Self.app(forTermProgram:))
             ?? Self.antigravityRunningApp(for: s) {
             if app.bundleIdentifier == Self.codexBundleId, let url = Self.codexThreadURL(s.sessionId) {
@@ -223,8 +224,13 @@ struct TerminalJumper {
     /// an empty context, not nil), so a Codex session with no TERM_PROGRAM ran in the app. The URL
     /// launches the app when it has quit.
     static func codexAppThread(_ s: SessionState) -> URL? {
-        guard s.agent == .codex, s.terminal?.termProgram == nil, s.terminal?.isWave != true else { return nil }
+        guard s.isCodexApp else { return nil }
         return codexThreadURL(s.sessionId)
+    }
+
+    static func codexRunningApp(for s: SessionState) -> NSRunningApplication? {
+        guard s.isCodexApp else { return nil }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: codexBundleId).first { !$0.isTerminated }
     }
 
     /// Activates or launches the Antigravity desktop app/IDE and selects `target` when running the desktop app.
@@ -284,9 +290,18 @@ struct TerminalJumper {
     static func antigravityRunningApp(for s: SessionState) -> NSRunningApplication? {
         guard let primary = antigravityBundleId(for: s) else { return nil }
         let fallback = primary == antigravityIDEBundleId ? antigravityBundleId : antigravityIDEBundleId
-        return NSRunningApplication.runningApplications(withBundleIdentifier: primary).first
-            ?? NSRunningApplication.runningApplications(withBundleIdentifier: fallback).first
-            ?? NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier?.hasPrefix(antigravityBundleId) == true && $0.activationPolicy == .regular }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: primary).first { !$0.isTerminated }
+            ?? NSRunningApplication.runningApplications(withBundleIdentifier: fallback).first { !$0.isTerminated }
+            ?? NSWorkspace.shared.runningApplications.first {
+                !$0.isTerminated && $0.bundleIdentifier?.hasPrefix(antigravityBundleId) == true && $0.activationPolicy == .regular
+            }
+    }
+
+    /// Whether the persistent desktop app hosting `s` (Antigravity App/IDE or Codex App) is currently running.
+    static func hostDesktopAppRunning(for s: SessionState) -> Bool {
+        if s.isAntigravityApp { return antigravityRunningApp(for: s) != nil }
+        if s.isCodexApp { return codexRunningApp(for: s) != nil }
+        return false
     }
 
     static func antigravityAppURL(for s: SessionState) -> URL? {

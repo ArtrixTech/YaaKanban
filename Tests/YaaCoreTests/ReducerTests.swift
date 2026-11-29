@@ -3299,4 +3299,61 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
             #expect(AntigravityPickerMatch.score(rowText: "Test Thread \(age)", title: "Test Thread", project: nil) == 4)
         }
     }
+
+    @Test func desktopAppLivenessFollowsHostAppNotStalePid() {
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        // Pre-reboot Antigravity Desktop App conversation: old language_server PID (5094) is dead,
+        // while Antigravity.app is running again after reboot. Must NOT be reported as gone.
+        var agApp = SessionState(agent: .antigravity, sessionId: "9ac0bd04-b1e0-4000-8000-000000000001", at: t0)
+        agApp.status = .idle
+        agApp.agentPid = 5094
+        agApp.transcriptPath = "/Users/me/.gemini/antigravity/brain/9ac0bd04/transcript.jsonl"
+        #expect(agApp.isAntigravityApp)
+        #expect(!agApp.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        // When Antigravity.app is actually quit, it IS gone — even if another OS process reused the old PID.
+        #expect(agApp.isGone(isProcessAlive: { _ in true }, isHostAppRunning: { false }))
+        // Explicitly killed/ended Antigravity session stays gone even while the app runs.
+        var agEnded = agApp
+        agEnded.status = .ended
+        #expect(agEnded.isGone(isProcessAlive: { _ in true }, isHostAppRunning: { true }))
+
+        // Antigravity IDE follows the same host-app rule.
+        var agIDE = agApp
+        agIDE.transcriptPath = "/Users/me/.gemini/antigravity-ide/brain/9ac0bd04/transcript.jsonl"
+        #expect(agIDE.isAntigravityApp)
+        #expect(!agIDE.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(agIDE.isGone(isProcessAlive: { _ in true }, isHostAppRunning: { false }))
+
+        // Antigravity CLI (`agy`) is a per-session process: dead PID MUST still be gone even if Antigravity.app runs.
+        var agCLI = agApp
+        agCLI.transcriptPath = "/Users/me/.gemini/antigravity-cli/brain/9ac0bd04/transcript.jsonl"
+        agCLI.terminal = TerminalContext(termProgram: "waveterm", waveBlockId: "b1")
+        #expect(!agCLI.isAntigravityApp)
+        #expect(agCLI.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(!agCLI.isGone(isProcessAlive: { $0 == 5094 }, isHostAppRunning: { false }))
+
+        // Codex Desktop App shares one app-server PID across restarts: follows host app, not stale PID.
+        var codexApp = SessionState(agent: .codex, sessionId: "01a201be-6429-7492-8ef4-f196c20f5149", at: t0)
+        codexApp.status = .idle
+        codexApp.agentPid = 63326
+        codexApp.terminal = TerminalContext()
+        #expect(codexApp.isCodexApp)
+        #expect(!codexApp.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(codexApp.isGone(isProcessAlive: { _ in true }, isHostAppRunning: { false }))
+
+        // Codex CLI (even in a terminal without TERM_PROGRAM, identified by tty) still checks agentPid.
+        var codexCLI = codexApp
+        codexCLI.terminal = TerminalContext(tty: "/dev/ttys003")
+        #expect(!codexCLI.isCodexApp)
+        #expect(codexCLI.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(!codexCLI.isGone(isProcessAlive: { $0 == 63326 }, isHostAppRunning: { false }))
+
+        // Ordinary CLI agent (Claude Code) continues to follow agentPid.
+        var claude = SessionState(agent: .claudeCode, sessionId: "s-1", at: t0)
+        claude.status = .idle
+        claude.agentPid = 42000
+        #expect(claude.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(!claude.isGone(isProcessAlive: { $0 == 42000 }, isHostAppRunning: { false }))
+    }
 }

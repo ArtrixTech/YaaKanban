@@ -1485,7 +1485,8 @@ final class AppModel {
         let cmd = resumeCommand(for: s)
         let agentName = displayName(for: s)
         let name = s.terminal?.termProgram.flatMap(TerminalJumper.app(forTermProgram:))?.localizedName ?? String(localized: "Terminal")
-        let why: String? = s.terminal?.isWave == true && runners.isEmpty ? String(localized: "Wave’s authorization has expired")
+        let isDesktopApp = s.isAntigravityApp || TerminalJumper.codexAppThread(s) != nil
+        let why: String? = !isDesktopApp && s.terminal?.isWave == true && runners.isEmpty ? String(localized: "Wave’s authorization has expired")
             : TerminalJumper.runsResume(s, resumeCommand: cmd) ? nil
             : cmd == nil && s.agent == .custom ? String(localized: "No resume command is configured for \(agentName)")
             : s.terminal?.termProgram == "waveterm" ? String(localized: "It’s not known which Wave tab it was in")
@@ -1557,9 +1558,13 @@ final class AppModel {
         return alert
     }
 
-    /// The agent is no longer running this session: it ended, or its process died (a crashed terminal).
+    /// The agent is no longer running this session: it ended, its host desktop app is not running
+    /// (for Antigravity App/IDE and Codex App, whose conversations survive app restarts and reboots),
+    /// or its CLI process died (a crashed terminal).
     static func isGone(_ s: SessionState) -> Bool {
-        s.status == .ended || s.agentPid.map { !ProcessUtil.isAlive($0) } ?? false
+        s.isGone(isProcessAlive: ProcessUtil.isAlive) {
+            TerminalJumper.hostDesktopAppRunning(for: s)
+        }
     }
 
     /// Ends a session on the boards: it stays in history and comes back if the agent needs the user.

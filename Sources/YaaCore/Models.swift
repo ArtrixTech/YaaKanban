@@ -570,6 +570,26 @@ public struct SessionState: Codable, Equatable, Identifiable, Sendable {
         return terminal?.termProgram == nil && terminal?.isWave != true
     }
 
+    /// Whether this session ran inside the Codex desktop app (hooks carry no terminal context).
+    public var isCodexApp: Bool {
+        agent == .codex && terminal?.termProgram == nil && terminal?.isWave != true && terminal?.tty == nil
+    }
+
+    /// Whether the session's live runtime is gone (clicking should ask to reopen/launch instead of
+    /// jumping straight in).
+    /// - Persistent desktop-app sessions (Antigravity App/IDE, Codex App) share a backend daemon
+    ///   PID that changes across reboots and app restarts while all their conversations stay open
+    ///   in the app; liveness therefore follows the host desktop app (`isHostAppRunning`), not the
+    ///   recorded `agentPid`.
+    /// - Terminal / CLI sessions are individual processes, so liveness follows `agentPid`.
+    public func isGone(isProcessAlive: (Int32) -> Bool, isHostAppRunning: () -> Bool = { false }) -> Bool {
+        if status == .ended { return true }
+        if isAntigravityApp || isCodexApp {
+            return !isHostAppRunning()
+        }
+        return agentPid.map { !isProcessAlive($0) } ?? false
+    }
+
     /// Whether a link URL (such as an Accessibility `AXURL` from Antigravity's sidebar) points to
     /// conversation `id` (`/c/<id>`).
     public static func matchesAntigravityURL(_ raw: String, conversationId id: String) -> Bool {

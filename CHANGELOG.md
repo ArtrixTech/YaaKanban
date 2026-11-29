@@ -13,6 +13,10 @@ the update.
 - New agent detection reminder: when a newly installed supported agent is detected on your Mac without YaaKanban hooks yet, YaaKanban notifies you (system notification with an Install Hook action, dismissible floating-panel banner, menu-bar row, and Settings › Agent integrations banner) so you can update hooks in one click. Toggleable in Settings › Alerts.
 - Settings › Agent integrations now displays built-in agents in a uniform 2-column card grid with per-agent session counts and on-demand caveat popovers so more agents fit cleanly on screen at once.
 
+### Fixed
+
+- Clicking an Antigravity App/IDE or Codex App conversation card after a reboot or app restart no longer prompts that the process is gone when the desktop app is already running; YaaKanban now jumps straight to the conversation instead of checking the stale pre-restart daemon PID.
+
 ## [0.2.8] - 2026-11-26
 
 ### Added

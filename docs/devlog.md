@@ -1,8 +1,23 @@
 # Devlog
 
-## fix(antigravity): fix ⌘K picker jump for virtualized offscreen conversations
+## fix(antigravity): check host desktop app instead of stale daemon PID for jump liveness
 
 `PENDING` | 2026-11-29
+
+- **Changes**:
+  - Added `SessionState.isCodexApp` and `SessionState.isGone(isProcessAlive:isHostAppRunning:)` (`Sources/YaaCore/Models.swift`): persistent desktop-app sessions (`isAntigravityApp` and `isCodexApp`) check whether their host desktop app is running rather than whether their recorded backend daemon `agentPid` is still alive, while CLI sessions (including `agy` CLI and terminal Codex) continue checking `agentPid` and `.ended` sessions stay gone.
+  - Added `TerminalJumper.codexRunningApp(for:)` and `TerminalJumper.hostDesktopAppRunning(for:)` (`Sources/YaaKanban/TerminalJumper.swift`), filtered `!$0.isTerminated` in `antigravityRunningApp(for:)`, and prioritized `codexRunningApp(for:)` ahead of `hostApp(of: agentPid)` in `jump(to:)` so stale-PID reuse cannot misroute Codex App clicks.
+  - Updated `AppModel.isGone(_:)` (`Sources/YaaKanban/AppModel.swift`) to delegate to `SessionState.isGone`, and guarded `AppModel.jump(_:)` so desktop-app sessions that inherited Wave environment variables never fall into the expired-Wave-token alert when their desktop app is closed.
+  - Added unit tests `desktopAppLivenessFollowsHostAppNotStalePid` in `Tests/YaaCoreTests/ReducerTests.swift`; updated `CHANGELOG.md`.
+- **Reason**: Antigravity Desktop App / IDE (and Codex Desktop App) host all conversations under one shared backend daemon (`language_server` / app-server). After a Mac reboot or app restart, the app launches with a new daemon PID while every conversation remains visible in its sidebar, but pre-restart sessions in `history.sqlite` still carried the old dead `agentPid` (33 of 38 active idle Antigravity cards on live DB had dead PID `5094` vs current `1489`). `AppModel.isGone` checked only `ProcessUtil.isAlive(agentPid)` and popped up `"Antigravity 进程已不在 — 是否在 Antigravity 中打开此对话？"` on every click (and showed `"在原终端恢复"` in tooltips/menus), even though confirming ran the exact same `jumpAntigravity` path and jumped immediately.
+- **User feedback**: Reported that after rebooting the Mac, clicking many Antigravity conversations prompted that the conversation was not open in Antigravity and asked whether to open it, even though those conversations were visible in Antigravity's sidebar and jumped normally on confirmation.
+- **Process**: Verified live running processes (`Antigravity` PID `767`, `language_server` PID `1489`) against `history.sqlite` (33/38 active idle Antigravity sessions carrying dead pre-reboot PID `5094`, 0 top-level `ended` rows, 19/19 Codex App rows having `tty == nil`). Verified red-to-green TDD on `desktopAppLivenessFollowsHostAppNotStalePid`, `make build`, `make test` (all suites passing), `make l10n` (523 keys / 0 problems across 9 locales), and `make install`.
+- **Result**: Local `YaaKanban.app` rebuilt, signed (team `5KZD8GBF7G`), and installed; clicking pre-reboot/pre-restart Antigravity App/IDE and Codex App conversations now jumps straight into the running app without a bogus confirmation prompt, while still prompting when the desktop app is actually closed.
+- **Notes**: `StuckDetector.evaluate` and `AntigravityIndex.reconcile` intentionally keep checking `ProcessUtil.isAlive(agentPid)` so a crashed or reboot-interrupted mid-turn session still surfaces accurately without false background-work holds.
+
+## fix(antigravity): fix ⌘K picker jump for virtualized offscreen conversations
+
+`5ade525` | 2026-11-29
 
 - **Changes**:
   - Extended `AntigravitySummary`, `AntigravityJumpTarget`, and `AntigravityIndex.readDB` (`Sources/YaaCore/AntigravityIndex.swift`) to read `project_id` and `workspace_uris`, resolve project display names via `conversations_fts` metadata rows (`chunk_index = -1`, ordered by `last_modified_time ASC` so renamed projects use the latest name; ~0.25 ms), derive standalone workspace basenames from `workspace_uris`, flag unindexed projects (`hasUnknownProject`), and return `nil` on transient SQLite errors (`SQLITE_BUSY`) so mtime cache entries are never poisoned.
