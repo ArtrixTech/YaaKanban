@@ -13,10 +13,16 @@ public struct AntigravitySummary: Equatable, Sendable {
     public var notFullyIdle: Bool
     public var killed: Bool
     public var lastModifiedAt: Date?
+    /// Antigravity picker subtitle: project display name (from `conversations_fts`, e.g. `"ScentPlanet"`),
+    /// or standalone workspace folder basename (from `workspace_uris`), or `nil` when none.
+    public var projectName: String?
+    /// True when the conversation belongs to a non-standalone `project_id` whose display name was not
+    /// found in `conversations_fts` yet.
+    public var hasUnknownProject: Bool
 
     public init(title: String? = nil, parentId: String? = nil, sideQuestionParentId: String? = nil,
                 status: String? = nil, notFullyIdle: Bool = false, killed: Bool = false,
-                lastModifiedAt: Date? = nil) {
+                lastModifiedAt: Date? = nil, projectName: String? = nil, hasUnknownProject: Bool = false) {
         self.title = title
         self.parentId = parentId
         self.sideQuestionParentId = sideQuestionParentId
@@ -24,6 +30,8 @@ public struct AntigravitySummary: Equatable, Sendable {
         self.notFullyIdle = notFullyIdle
         self.killed = killed
         self.lastModifiedAt = lastModifiedAt
+        self.projectName = projectName
+        self.hasUnknownProject = hasUnknownProject
     }
 
     /// True while Antigravity reports active work (planner running, or turn idle while waiting on
@@ -44,13 +52,268 @@ public struct AntigravityJumpTarget: Equatable, Sendable {
     public var conversationId: String
     /// Real title of `conversationId`, used for window-title matching and `⌘K` picker fallback.
     public var conversationTitle: String?
+    /// Antigravity picker subtitle for `conversationId` (project display name or standalone workspace
+    /// folder basename), or `nil` when outside-of-project without a workspace or not yet indexed.
+    public var projectName: String?
+    /// True when `conversationId` belongs to a project whose display name is not yet in `conversations_fts`.
+    public var hasUnknownProject: Bool
     /// Title of the `/btw` side-question tab inside `conversationId`'s right panel, if jumping to a side question.
     public var sideQuestionTitle: String?
 
-    public init(conversationId: String, conversationTitle: String? = nil, sideQuestionTitle: String? = nil) {
+    public init(conversationId: String, conversationTitle: String? = nil,
+                projectName: String? = nil, hasUnknownProject: Bool = false,
+                sideQuestionTitle: String? = nil) {
         self.conversationId = conversationId
         self.conversationTitle = conversationTitle
+        self.projectName = projectName
+        self.hasUnknownProject = hasUnknownProject
         self.sideQuestionTitle = sideQuestionTitle
+    }
+}
+
+/// Matches a row in Antigravity's `⌘K` conversation picker against a target conversation title.
+/// Chromium exposes the highlighted (`aria-activedescendant`) row as a leaf `AXStaticText` whose
+/// `AXValue` concatenates `<title> [<project>] [<worktree|snippet>] [Delete Unarchive] <age>`,
+/// whereas unselected rows expose structured children (sometimes split across fuzzy-match highlight
+/// spans).
+public enum AntigravityPickerMatch {
+    public struct Candidate: Equatable, Sendable {
+        public var rowText: String?
+        public var childTexts: [String]
+
+        public init(rowText: String?, childTexts: [String] = []) {
+            self.rowText = rowText
+            self.childTexts = childTexts
+        }
+    }
+
+    /// Resolves picker project matching parameters from `target` and session fallback `sessionProject`.
+    public static func pickerContext(target: AntigravityJumpTarget?, sessionProject: String?) -> (project: String?, hasUnknownProject: Bool) {
+        if let target {
+            if let name = target.projectName, !name.isEmpty {
+                return (name, false)
+            }
+            if target.hasUnknownProject {
+                return (nil, true)
+            }
+            return (nil, false)
+        }
+        if let sp = sessionProject?.trimmingCharacters(in: .whitespacesAndNewlines), !sp.isEmpty {
+            return (sp, false)
+        }
+        return (nil, false)
+    }
+
+    /// Scores how well a picker row matches `title`:
+    /// - 4: exact title + exact project/outside match (including worktree/archived action buttons)
+    /// - 3: exact title match (e.g. project + FTS snippet, or picker omitted project badge)
+    /// - 1: unique fallback (unindexed project display name, or outside-of-project FTS snippet)
+    /// - `nil`: no match (including known-wrong project or prefix-colliding longer title)
+    public static func score(rowText: String?, childTexts: [String] = [],
+                             title: String, project: String? = nil,
+                             hasUnknownProject: Bool = false) -> Int? {
+        let needle = normalize(title)
+        guard !needle.isEmpty else { return nil }
+        let proj = project.map(normalize).flatMap { $0.isEmpty ? nil : $0 }
+        let hasProj = proj != nil
+        let cleanedChildren = childTexts.map(normalize).filter { !$0.isEmpty }
+
+        if !cleanedChildren.isEmpty {
+            let first = cleanedChildren[0]
+            if first == needle {
+                var meta = Array(cleanedChildren.dropFirst())
+                let hadAge = meta.last.map(isRelativeAge) ?? false
+                if hadAge { meta.removeLast() }
+                while let last = meta.last, last == "delete" || last == "unarchive" { meta.removeLast() }
+
+                if let proj {
+                    if meta.first == proj { return meta.count <= 2 ? 4 : 3 }
+                    if meta.isEmpty { return hadAge || cleanedChildren.count == 1 ? 3 : nil }
+                    // Known project mismatch (e.g. "Alpha" when target is "Beta"), or highlight-split longer title.
+                    return nil
+                }
+                if !hasUnknownProject {
+                    // Outside-of-project without workspace: must not carry a project badge.
+                    if meta.isEmpty { return 4 }
+                    if hadAge, meta.contains(where: { $0.contains("...") || $0.contains("…") }) { return 1 }
+                    return nil
+                }
+                // Unindexed project: accept exact single-subtitle row only as settled fallback (guards
+                // against highlight-split longer titles like `["DS-160", "Form Review", "Proj", "1h"]`).
+                if meta.isEmpty { return 3 }
+                if meta.count == 1, hadAge { return 1 }
+                return nil
+            }
+            // If child[0] is NOT a prefix of `needle`, this row's title is provably different
+            // (e.g. `["DS-160 Form Review", ...]` or `["Fix bug", "YaaKanban", "2m"]`).
+            // If child[0] IS a prefix of `needle`, Antigravity's fuzzy-match highlighter split the
+            // title into multiple `<span>` children (e.g. `["AGYCLI", "Plugin", "PR", "Review", "4h"]`):
+            // fall through to `rowText` matching.
+            guard needle.hasPrefix(first) else { return nil }
+        }
+
+        let rawText = rowText.map(normalize).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (cleanedChildren.isEmpty ? nil : cleanedChildren.joined(separator: " "))
+        guard let lower = rawText else { return nil }
+        if lower == needle { return 4 }
+
+        guard lower.hasPrefix(needle + " ") else { return nil }
+        let rest = String(lower.dropFirst(needle.count + 1))
+        guard !rest.isEmpty else { return nil }
+
+        let (body, hadAge) = stripTrailingMeta(rest)
+
+        // `<title> [Delete Unarchive] <age>` (no subtitle between title and age).
+        if body.isEmpty {
+            guard hadAge else { return nil }
+            return hasProj ? 3 : 4
+        }
+
+        // Known project/workspace subtitle: `<title> <project> [<worktree|snippet>] [Delete Unarchive] <age>`.
+        if let proj {
+            if body == proj { return 4 }
+            if body.hasPrefix(proj + " ") {
+                let extra = String(body.dropFirst(proj.count + 1))
+                if hadAge {
+                    return extra.split(separator: " ").count <= 1 ? 4 : 3
+                }
+            }
+            return nil
+        }
+
+        // Outside-of-project (no workspace) with an FTS body snippet containing ellipsis before `<age>`.
+        if !hasUnknownProject {
+            if hadAge, body.contains("...") || body.contains("…") {
+                return 1
+            }
+            return nil
+        }
+
+        // Unindexed project (`project_id` not yet in `conversations_fts`): `<title> <1..3 words> <age>`.
+        if hadAge, body.split(separator: " ").count <= 3 {
+            return 1
+        }
+        return nil
+    }
+
+    /// Selects the index of the best matching row among `candidates`.
+    /// - Score 4: accepted immediately.
+    /// - Score 3: accepted immediately when no project subtitle is expected, or once `allowFallback`
+    ///   is true (so a known-project Score-4 FTS result beats an earlier unfiltered no-project duplicate).
+    /// - Score 1: accepted only when `allowFallback` is true and unique.
+    public static func bestIndex(candidates: [Candidate], title: String,
+                                 project: String? = nil, hasUnknownProject: Bool = false,
+                                 allowFallback: Bool = false) -> Int? {
+        let hasProj = project.map(normalize).map { !$0.isEmpty } ?? false
+        var scored: [(index: Int, score: Int, length: Int)] = []
+        for (i, c) in candidates.enumerated() {
+            if let s = score(rowText: c.rowText, childTexts: c.childTexts,
+                             title: title, project: project, hasUnknownProject: hasUnknownProject) {
+                let len = (c.rowText?.count ?? c.childTexts.joined(separator: " ").count)
+                scored.append((i, s, len))
+            }
+        }
+        guard let maxScore = scored.map(\.score).max() else { return nil }
+        if maxScore >= 4 || (maxScore == 3 && (!hasProj || allowFallback)) {
+            return scored
+                .filter { $0.score == maxScore }
+                .min { ($0.length, $0.index) < ($1.length, $1.index) }?.index
+        }
+        if allowFallback && maxScore == 1 && scored.count == 1 {
+            return scored[0].index
+        }
+        return nil
+    }
+
+    static func normalize(_ raw: String) -> String {
+        raw.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+
+    /// Strips optional trailing relative age and archived action button labels (`Delete`, `Unarchive`).
+    private static func stripTrailingMeta(_ s: String) -> (body: String, hadAge: Bool) {
+        var tokens = s.split(separator: " ").map(String.init)
+        var hadAge = false
+        for suffixLen in [3, 2, 1] where tokens.count >= suffixLen {
+            let suffix = tokens.suffix(suffixLen).joined(separator: " ")
+            if isRelativeAge(suffix) {
+                tokens.removeLast(suffixLen)
+                hadAge = true
+                break
+            }
+        }
+        if hadAge {
+            while let last = tokens.last, last == "delete" || last == "unarchive" {
+                tokens.removeLast()
+            }
+        }
+        return (tokens.joined(separator: " "), hadAge)
+    }
+
+    static func isRelativeAge(_ raw: String) -> Bool {
+        let s = normalize(raw)
+        guard !s.isEmpty else { return false }
+        if s == "now" || s == "just now" || s == "yesterday" || s == "刚刚" || s == "昨天" { return true }
+
+        // Compact ASCII durations: `45s`, `2m`, `4h`, `1d`, `3w`, `2mo`, `1y` (optional ` ago`).
+        let core = s.hasSuffix(" ago") ? String(s.dropLast(4)).trimmingCharacters(in: .whitespaces) : s
+        if matchesCompactDuration(core) { return true }
+
+        // Spaced English durations with `ago`: `5 min ago`, `2 hours ago`, `1 day ago`.
+        if s.hasSuffix(" ago") {
+            let parts = core.split(separator: " ")
+            if parts.count == 2, parts[0].allSatisfy(\.isASCII), parts[0].allSatisfy(\.isNumber), !parts[0].isEmpty,
+               ["s", "sec", "secs", "second", "seconds", "m", "min", "mins", "minute", "minutes",
+                "h", "hr", "hrs", "hour", "hours", "d", "day", "days", "w", "wk", "wks", "week", "weeks",
+                "mo", "mos", "month", "months", "y", "yr", "yrs", "year", "years"].contains(String(parts[1])) {
+                return true
+            }
+        }
+
+        // Localized Chinese durations: `3分钟前`, `2小时前`, `1天前`, etc.
+        for suffix in ["秒前", "分钟前", "小时前", "天前", "周前", "个月前", "年前"] where s.hasSuffix(suffix) {
+            let num = s.dropLast(suffix.count).trimmingCharacters(in: .whitespaces)
+            if !num.isEmpty, num.count <= 4, num.allSatisfy(\.isNumber) { return true }
+        }
+
+        // ISO date: `YYYY-MM-DD`.
+        if s.count == 10 {
+            let parts = s.split(separator: "-", omittingEmptySubsequences: false)
+            if parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+               parts.allSatisfy({ $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }),
+               let m = Int(parts[1]), (1...12).contains(m),
+               let d = Int(parts[2]), (1...31).contains(d) {
+                return true
+            }
+        }
+
+        // Short English calendar dates: `oct 25` or `nov 29, 2026`.
+        let tokens = s.split(separator: " ")
+        if tokens.count == 2 || tokens.count == 3 {
+            let months: Set<Substring> = ["jan", "feb", "mar", "apr", "may", "jun",
+                                          "jul", "aug", "sep", "sept", "oct", "nov", "dec"]
+            if months.contains(tokens[0]) {
+                let dayToken = tokens[1].hasSuffix(",") ? tokens[1].dropLast() : tokens[1]
+                if (1...2).contains(dayToken.count), dayToken.allSatisfy(\.isASCII),
+                   let day = Int(dayToken), (1...31).contains(day) {
+                    if tokens.count == 2 { return true }
+                    if tokens[2].count == 4, tokens[2].allSatisfy(\.isASCII), tokens[2].allSatisfy(\.isNumber) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func matchesCompactDuration(_ s: String) -> Bool {
+        let units = ["mo", "s", "m", "h", "d", "w", "y"]
+        for u in units where s.hasSuffix(u) {
+            let num = s.dropLast(u.count)
+            if !num.isEmpty, num.count <= 4, num.allSatisfy(\.isASCII), num.allSatisfy(\.isNumber) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -212,8 +475,15 @@ public final class AntigravityIndex {
                 break
             }
         }
-        let hostTitle = map[cur]?.title ?? (cur == conversationId ? fallbackTitle : nil)
-        return AntigravityJumpTarget(conversationId: cur, conversationTitle: hostTitle, sideQuestionTitle: sideQuestionTitle)
+        let host = map[cur]
+        let hostTitle = host?.title ?? (cur == conversationId ? fallbackTitle : nil)
+        return AntigravityJumpTarget(
+            conversationId: cur,
+            conversationTitle: hostTitle,
+            projectName: host?.projectName,
+            hasUnknownProject: host?.hasUnknownProject ?? false,
+            sideQuestionTitle: sideQuestionTitle
+        )
     }
 
     private func entries(in dbURL: URL) -> [String: AntigravitySummary] {
@@ -227,20 +497,25 @@ public final class AntigravityIndex {
         if let hit = caches[key], hit.dbMtime == dbMtime, hit.walMtime == walMtime {
             return hit.entries
         }
-        let loaded = Self.readDB(at: dbURL)
+        guard let loaded = Self.readDB(at: dbURL) else {
+            // Transient SQLite failure (e.g. SQLITE_BUSY): return stale cache without poisoning mtime.
+            return caches[key]?.entries ?? [:]
+        }
         caches[key] = Cache(dbMtime: dbMtime, walMtime: walMtime, entries: loaded)
         return loaded
     }
 
-    private static func readDB(at url: URL) -> [String: AntigravitySummary] {
+    private static func readDB(at url: URL) -> [String: AntigravitySummary]? {
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
             if let db { sqlite3_close(db) }
-            return [:]
+            return nil
         }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 100)
 
+        let fullWithWorkspaceSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed, raw_summary, last_modified_time, project_id, workspace_uris FROM conversation_summaries;"
+        let fullWithProjectSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed, raw_summary, last_modified_time, project_id FROM conversation_summaries;"
         let fullWithTimeSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed, raw_summary, last_modified_time FROM conversation_summaries;"
         let fullSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed, raw_summary FROM conversation_summaries;"
         let statusSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed FROM conversation_summaries;"
@@ -249,17 +524,62 @@ public final class AntigravityIndex {
         var hasStatusCols = true
         var hasRawSummary = true
         var hasLastModified = true
-        if sqlite3_prepare_v2(db, fullWithTimeSQL, -1, &stmt, nil) != SQLITE_OK {
-            hasLastModified = false
-            if sqlite3_prepare_v2(db, fullSQL, -1, &stmt, nil) != SQLITE_OK {
-                hasRawSummary = false
-                if sqlite3_prepare_v2(db, statusSQL, -1, &stmt, nil) != SQLITE_OK {
-                    hasStatusCols = false
-                    guard sqlite3_prepare_v2(db, legacySQL, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        var hasProjectId = true
+        var hasWorkspaceURIs = true
+        if sqlite3_prepare_v2(db, fullWithWorkspaceSQL, -1, &stmt, nil) != SQLITE_OK {
+            hasWorkspaceURIs = false
+            if sqlite3_prepare_v2(db, fullWithProjectSQL, -1, &stmt, nil) != SQLITE_OK {
+                hasProjectId = false
+                if sqlite3_prepare_v2(db, fullWithTimeSQL, -1, &stmt, nil) != SQLITE_OK {
+                    hasLastModified = false
+                    if sqlite3_prepare_v2(db, fullSQL, -1, &stmt, nil) != SQLITE_OK {
+                        hasRawSummary = false
+                        if sqlite3_prepare_v2(db, statusSQL, -1, &stmt, nil) != SQLITE_OK {
+                            hasStatusCols = false
+                            guard sqlite3_prepare_v2(db, legacySQL, -1, &stmt, nil) == SQLITE_OK else { return nil }
+                        }
+                    }
                 }
             }
         }
         defer { sqlite3_finalize(stmt) }
+
+        // Resolve Antigravity project display names (`project_id` -> `conversations_fts.project`)
+        // using metadata rows (`chunk_index = -1`) ordered oldest-to-newest so renamed projects keep
+        // their latest display name while avoiding full-body FTS scans.
+        var projectNamesById: [String: String] = [:]
+        if hasProjectId {
+            var projStmt: OpaquePointer?
+            let orderClause = hasLastModified ? " ORDER BY s.last_modified_time ASC" : ""
+            let fastProjSQL = """
+                SELECT s.project_id, f.project
+                FROM conversation_summaries s
+                JOIN conversations_fts f ON s.conversation_id = f.conversation_id
+                WHERE f.chunk_index = -1 AND s.project_id != '' AND s.project_id != 'outside-of-project' AND f.project != ''\(orderClause);
+                """
+            let fallbackProjSQL = """
+                SELECT s.project_id, f.project
+                FROM conversation_summaries s
+                JOIN conversations_fts f ON s.conversation_id = f.conversation_id
+                WHERE s.project_id != '' AND s.project_id != 'outside-of-project' AND f.project != ''\(orderClause);
+                """
+            let prepared = sqlite3_prepare_v2(db, fastProjSQL, -1, &projStmt, nil) == SQLITE_OK
+                || sqlite3_prepare_v2(db, fallbackProjSQL, -1, &projStmt, nil) == SQLITE_OK
+            if prepared {
+                defer { sqlite3_finalize(projStmt) }
+                var projRC = sqlite3_step(projStmt)
+                while projRC == SQLITE_ROW {
+                    if let cPid = sqlite3_column_text(projStmt, 0),
+                       let cName = sqlite3_column_text(projStmt, 1) {
+                        let pid = String(cString: cPid).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let name = String(cString: cName).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !pid.isEmpty, !name.isEmpty { projectNamesById[pid] = name }
+                    }
+                    projRC = sqlite3_step(projStmt)
+                }
+                guard projRC == SQLITE_DONE else { return nil }
+            }
+        }
 
         let fracFmt = ISO8601DateFormatter()
         fracFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -269,7 +589,9 @@ public final class AntigravityIndex {
         var out: [String: AntigravitySummary] = [:]
         var annotationSideParents: [String: String] = [:]
         var sideQuestionTitles: [String: String] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            defer { rc = sqlite3_step(stmt) }
             guard let cId = sqlite3_column_text(stmt, 0) else { continue }
             let id = String(cString: cId)
             guard !id.isEmpty else { continue }
@@ -291,6 +613,25 @@ public final class AntigravityIndex {
                     parseTimestamp(String(cString: $0), fractional: fracFmt, plain: plainFmt)
                 }
                 : nil
+            let rawProjectId = hasProjectId
+                ? sqlite3_column_text(stmt, 8).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                : nil
+            let rawWorkspaces = hasWorkspaceURIs
+                ? sqlite3_column_text(stmt, 9).map { String(cString: $0) }
+                : nil
+            let isStandalone = rawProjectId == nil || rawProjectId == "" || rawProjectId == "outside-of-project"
+            let projectName: String?
+            let hasUnknownProject: Bool
+            if isStandalone {
+                projectName = firstWorkspaceName(from: rawWorkspaces)
+                hasUnknownProject = false
+            } else if let pid = rawProjectId, let display = projectNamesById[pid] {
+                projectName = display
+                hasUnknownProject = false
+            } else {
+                projectName = nil
+                hasUnknownProject = hasProjectId
+            }
 
             for childId in rawMeta.sideQuestionIds where childId != id {
                 annotationSideParents[childId] = id
@@ -332,9 +673,12 @@ public final class AntigravityIndex {
                 status: (rawStatus?.isEmpty == false) ? rawStatus : nil,
                 notFullyIdle: notFullyIdle,
                 killed: killed,
-                lastModifiedAt: lastModifiedAt
+                lastModifiedAt: lastModifiedAt,
+                projectName: projectName,
+                hasUnknownProject: hasUnknownProject
             )
         }
+        guard rc == SQLITE_DONE else { return nil }
 
         // Antigravity stores `/btw` side-question ownership in `conversation_parents` instead of
         // adding rows to `conversation_summaries`. Read it when present so side questions keep
@@ -526,6 +870,32 @@ public final class AntigravityIndex {
         guard let date = fracFmt.date(from: iso) ?? plainFmt.date(from: iso),
               date.timeIntervalSince1970 > 0 else { return nil }
         return date
+    }
+
+    /// Extracts the first workspace folder basename from Antigravity's `workspace_uris` column
+    /// (JSON array of `file://` URIs, or a bare URI/path), used as the picker subtitle for
+    /// standalone (`outside-of-project`) conversations opened in a workspace folder.
+    static func firstWorkspaceName(from raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let data = raw.data(using: .utf8),
+           let uris = try? JSONDecoder().decode([String].self, from: data) {
+            for uri in uris {
+                if let name = workspaceFolderName(fromURI: uri) { return name }
+            }
+            return nil
+        }
+        return workspaceFolderName(fromURI: raw)
+    }
+
+    private static func workspaceFolderName(fromURI raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let url = URL(string: trimmed), url.isFileURL {
+            let name = url.lastPathComponent
+            return (name.isEmpty || name == "/") ? nil : name
+        }
+        let name = URL(fileURLWithPath: trimmed).lastPathComponent
+        return (name.isEmpty || name == "/") ? nil : name
     }
 
     private static func readVarint(_ data: Data.SubSequence, _ i: inout Data.Index) -> UInt64? {

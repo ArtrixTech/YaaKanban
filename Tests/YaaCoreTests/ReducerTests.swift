@@ -3052,4 +3052,251 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(released?.status == .idle)
         #expect(released?.backgroundTasks == nil)
     }
+
+    @Test func antigravityIndexResolvesProjectDisplayNamesAndOutsideOfProject() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-proj-\(UUID().uuidString)")
+        let agDir = dir.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let ddl = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                raw_summary BLOB,
+                last_modified_time TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE conversations_fts (
+                conversation_id TEXT,
+                chunk_index INTEGER,
+                project TEXT
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+            INSERT INTO conversation_summaries VALUES ('out-1', 'AGYCLI Plugin PR Review', '', 'CASCADE_RUN_STATUS_IDLE', 1, 0, NULL, '2026-11-29 04:43:50+00:00', 'outside-of-project', '');
+            INSERT INTO conversation_summaries VALUES ('out-ws', 'Standalone Folder Task', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-29 05:00:00+00:00', 'outside-of-project', '["file:///Users/artrix/GitHub/My%20Tool"]');
+            INSERT INTO conversation_summaries VALUES ('empty-pid', 'Empty Project Id Task', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-29 05:05:00+00:00', '', '');
+            INSERT INTO conversation_summaries VALUES ('proj-old', 'Older Thread', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-28 08:00:00+00:00', 'proj-sp', '');
+            INSERT INTO conversation_summaries VALUES ('proj-1', '有机CMF设计', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, NULL, '2026-11-29 08:00:00+00:00', 'proj-sp', '');
+            INSERT INTO conversation_summaries VALUES ('proj-new', 'Brand New Thread', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, NULL, '2026-11-29 08:05:00+00:00', 'proj-sp', '');
+            INSERT INTO conversation_summaries VALUES ('proj-unindexed', 'Unindexed Project Thread', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-29 08:06:00+00:00', 'proj-fresh', '');
+            INSERT INTO conversations_fts VALUES ('proj-old', -1, 'OldScentName');
+            INSERT INTO conversations_fts VALUES ('proj-1', -1, 'ScentPlanet');
+            INSERT INTO conversations_fts VALUES ('proj-1', 0, '');
+            INSERT INTO conversation_parents VALUES ('btw-in-proj', 'proj-1');
+            INSERT INTO conversation_parents VALUES ('btw-in-out', 'out-1');
+            """
+        #expect(sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+
+        // Outside-of-project without workspace reports nil projectName and hasUnknownProject == false.
+        let outTarget = index.jumpTarget(of: "out-1", in: dbURL)
+        #expect(outTarget == AntigravityJumpTarget(
+            conversationId: "out-1",
+            conversationTitle: "AGYCLI Plugin PR Review",
+            projectName: nil,
+            hasUnknownProject: false,
+            sideQuestionTitle: nil
+        ))
+
+        // Standalone conversation with a workspace folder resolves the decoded folder basename.
+        let wsTarget = index.jumpTarget(of: "out-ws", in: dbURL)
+        #expect(wsTarget.projectName == "My Tool")
+        #expect(wsTarget.hasUnknownProject == false)
+
+        // Empty project_id behaves like standalone without workspace.
+        let emptyTarget = index.jumpTarget(of: "empty-pid", in: dbURL)
+        #expect(emptyTarget.projectName == nil)
+        #expect(emptyTarget.hasUnknownProject == false)
+
+        // Renamed project picks the newest conversation's display name (`ScentPlanet`, not `OldScentName`),
+        // ignores body chunks (`chunk_index = 0`), and propagates to sibling conversations in the same project_id.
+        let projTarget = index.jumpTarget(of: "proj-1", in: dbURL)
+        #expect(projTarget.projectName == "ScentPlanet")
+        #expect(projTarget.hasUnknownProject == false)
+
+        let newSiblingTarget = index.jumpTarget(of: "proj-new", in: dbURL)
+        #expect(newSiblingTarget.projectName == "ScentPlanet")
+        #expect(newSiblingTarget.hasUnknownProject == false)
+
+        // Unindexed project has nil projectName and hasUnknownProject == true.
+        let freshTarget = index.jumpTarget(of: "proj-unindexed", in: dbURL)
+        #expect(freshTarget.projectName == nil)
+        #expect(freshTarget.hasUnknownProject == true)
+
+        // `/btw` side questions inherit their host conversation's project metadata.
+        #expect(index.jumpTarget(of: "btw-in-proj", in: dbURL).projectName == "ScentPlanet")
+        #expect(index.jumpTarget(of: "btw-in-out", in: dbURL).projectName == nil)
+        #expect(index.jumpTarget(of: "btw-in-out", in: dbURL).hasUnknownProject == false)
+
+        // `pickerContext` preserves exact known project, unindexed project flag, and standalone no-subtitle.
+        #expect(AntigravityPickerMatch.pickerContext(target: projTarget, sessionProject: "sp-embedded") == ("ScentPlanet", false))
+        #expect(AntigravityPickerMatch.pickerContext(target: outTarget, sessionProject: "ignored") == (nil, false))
+        #expect(AntigravityPickerMatch.pickerContext(target: freshTarget, sessionProject: nil) == (nil, true))
+        #expect(AntigravityPickerMatch.pickerContext(target: nil, sessionProject: "YaaKanban") == ("YaaKanban", false))
+    }
+
+    @Test func antigravityPickerMatchHandlesLeafAndStructuredRows() {
+        typealias Candidate = AntigravityPickerMatch.Candidate
+
+        // 1. Active leaf row for an outside-of-project conversation (real regression: `AGYCLI Plugin PR Review 4h`).
+        #expect(AntigravityPickerMatch.score(
+            rowText: "AGYCLI Plugin PR Review 4h",
+            childTexts: [],
+            title: "AGYCLI Plugin PR Review",
+            project: nil,
+            hasUnknownProject: false
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "评估 djonehub 4G 接入可靠性 now",
+            childTexts: [],
+            title: "评估 djonehub 4G 接入可靠性",
+            project: nil,
+            hasUnknownProject: false
+        ) == 4)
+
+        // Outside-of-project must reject longer titles that merely share a prefix.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "AGYCLI Plugin PR Review Followup 2h",
+            childTexts: [],
+            title: "AGYCLI Plugin PR Review",
+            project: nil,
+            hasUnknownProject: false
+        ) == nil)
+
+        // 2. Known-project leaf rows: match exact project, worktree, archived buttons, and reject prefix collisions.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "有机CMF设计 ScentPlanet 14m",
+            childTexts: [],
+            title: "有机CMF设计",
+            project: "ScentPlanet"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "有机CMF设计 ScentPlanet feat/x 14m",
+            childTexts: [],
+            title: "有机CMF设计",
+            project: "ScentPlanet"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Old Thread ScentPlanet Delete Unarchive 3d",
+            childTexts: [],
+            title: "Old Thread",
+            project: "ScentPlanet"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Old Thread Delete Unarchive 3d",
+            childTexts: [],
+            title: "Old Thread",
+            project: nil
+        ) == 4)
+        // Must NEVER false-positive on prefix-colliding longer titles even with allowFallback == true.
+        for wrong in ["DS-160 Form Review ScentPlanet 16h", "DS-160 Review ScentPlanet 16h", "DS-160 Form Review 16h"] {
+            #expect(AntigravityPickerMatch.bestIndex(
+                candidates: [Candidate(rowText: wrong)],
+                title: "DS-160",
+                project: "ScentPlanet",
+                hasUnknownProject: false,
+                allowFallback: true
+            ) == nil)
+        }
+
+        // 3. Highlight-split childTexts (Antigravity wraps matched tokens in fuzzy-match spans).
+        #expect(AntigravityPickerMatch.score(
+            rowText: "AGYCLI Plugin PR Review 4h",
+            childTexts: ["AGYCLI", "Plugin", "PR", "Review", "4h"],
+            title: "AGYCLI Plugin PR Review",
+            project: nil
+        ) == 4)
+        // Highlight-split longer title must still be rejected.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "DS-160 Form Review ScentPlanet 16h",
+            childTexts: ["DS-160", "Form Review", "ScentPlanet", "16h"],
+            title: "DS-160",
+            project: "ScentPlanet"
+        ) == nil)
+
+        // 4. FTS body snippet rows.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "有机CMF设计 ScentPlanet ...matched body snippet... 14m",
+            childTexts: [],
+            title: "有机CMF设计",
+            project: "ScentPlanet"
+        ) == 3)
+        let outsideSnippet = [Candidate(rowText: "AGYCLI Plugin PR Review ...matched body... 4h")]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: outsideSnippet, title: "AGYCLI Plugin PR Review", project: nil, allowFallback: false) == nil)
+        #expect(AntigravityPickerMatch.bestIndex(candidates: outsideSnippet, title: "AGYCLI Plugin PR Review", project: nil, allowFallback: true) == 0)
+
+        // 5. Multi-child structured rows: never match project badge as title; never accept known-wrong project.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "接入飞书 CLI LY-Analysis 2m",
+            childTexts: ["接入飞书 CLI", "LY-Analysis", "2m"],
+            title: "接入飞书 CLI",
+            project: "LY-Analysis"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Fix bug YaaKanban 2m",
+            childTexts: ["Fix bug", "YaaKanban", "2m"],
+            title: "YaaKanban",
+            project: "YaaKanban"
+        ) == nil)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Weekly Review Alpha 1h",
+            childTexts: ["Weekly Review", "Alpha", "1h"],
+            title: "Weekly Review",
+            project: "Beta"
+        ) == nil)
+        // Outside-of-project must reject in-project duplicate even when timestamp is missing.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Weekly Review Alpha",
+            childTexts: ["Weekly Review", "Alpha"],
+            title: "Weekly Review",
+            project: nil
+        ) == nil)
+
+        // Duplicate titles across different projects pick the exact matching project row.
+        let dupes = [
+            Candidate(rowText: "Weekly Review Alpha 1h", childTexts: ["Weekly Review", "Alpha", "1h"]),
+            Candidate(rowText: "Weekly Review Beta 3h", childTexts: ["Weekly Review", "Beta", "3h"]),
+        ]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: dupes, title: "Weekly Review", project: "Beta") == 1)
+
+        // Known-project target waits past 80ms before falling back to a no-project Score-3 duplicate.
+        let noProjDupe = [Candidate(rowText: "Weekly Review 1h")]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: noProjDupe, title: "Weekly Review", project: "Beta", allowFallback: false) == nil)
+        #expect(AntigravityPickerMatch.bestIndex(candidates: noProjDupe, title: "Weekly Review", project: "Beta", allowFallback: true) == 0)
+
+        // 6. Unindexed project fallback (including 3-word project display names) only fires when allowed and unique.
+        let singleUnknownProj = [
+            Candidate(rowText: "Brand New Thread Apple Golf Lab 14m", childTexts: []),
+        ]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: singleUnknownProj, title: "Brand New Thread", project: nil, hasUnknownProject: true, allowFallback: false) == nil)
+        #expect(AntigravityPickerMatch.bestIndex(candidates: singleUnknownProj, title: "Brand New Thread", project: nil, hasUnknownProject: true, allowFallback: true) == 0)
+
+        let ambiguousUnknownProj = [
+            Candidate(rowText: "DS-160 Alpha 1h", childTexts: []),
+            Candidate(rowText: "DS-160 Beta 2h", childTexts: []),
+        ]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: ambiguousUnknownProj, title: "DS-160", project: nil, hasUnknownProject: true, allowFallback: true) == nil)
+
+        // 7. Whitespace collapsing, invalid dates, pagination rows, and supported relative-age formats.
+        #expect(AntigravityPickerMatch.score(rowText: "Fix bug 2h", title: "Fix  bug", project: nil) == 4)
+        #expect(AntigravityPickerMatch.score(rowText: "Sprint Oct 99", title: "Sprint", project: nil) == nil)
+        #expect(AntigravityPickerMatch.score(rowText: "Show 3 more...", title: "Show", project: nil) == nil)
+        for age in ["now", "just now", "yesterday", "45s", "2m", "4h", "1d", "3w", "2mo", "1y", "5m ago", "Oct 25", "Nov 29, 2026", "2026-11-29"] {
+            #expect(AntigravityPickerMatch.score(rowText: "Test Thread \(age)", title: "Test Thread", project: nil) == 4)
+        }
+    }
 }
