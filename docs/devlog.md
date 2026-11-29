@@ -1,8 +1,17 @@
 # Devlog
 
-## fix(antigravity): check host desktop app instead of stale daemon PID for jump liveness
+## chore(release): bump to 0.2.9
 
 `PENDING` | 2026-11-29
+
+- **Changes**: Cut `## [0.2.9] - 2026-11-29` in `CHANGELOG.md` (polishing the Antigravity summary line), bumped `Resources/Info.plist` to `0.2.9` (build `13`), and backfilled commit hash `5874c7b` on the previous devlog entry.
+- **Reason**: Release v0.2.9 shipping Antigravity App/CLI/IDE support, new-agent hook detection reminders, the 2-column Agent integrations grid, and host-app jump liveness fixes.
+- **User feedback**: "帮我发版，主要优化就是支持了Antigravity"
+- **Result**: Ready to merge `develop` → `main` and publish GitHub Release `v0.2.9` signed by team `5KZD8GBF7G`.
+
+## fix(antigravity): check host desktop app instead of stale daemon PID for jump liveness
+
+`5874c7b` | 2026-11-29
 
 - **Changes**:
   - Added `SessionState.isCodexApp` and `SessionState.isGone(isProcessAlive:isHostAppRunning:)` (`Sources/YaaCore/Models.swift`): persistent desktop-app sessions (`isAntigravityApp` and `isCodexApp`) check whether their host desktop app is running rather than whether their recorded backend daemon `agentPid` is still alive, while CLI sessions (including `agy` CLI and terminal Codex) continue checking `agentPid` and `.ended` sessions stay gone.
