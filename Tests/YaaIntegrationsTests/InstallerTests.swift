@@ -871,4 +871,102 @@ private func json(_ url: URL) throws -> [String: Any] {
             #expect(throws: IntegrationError.self) { try i.plan(install: true, home: h, yaak: yaak) }
         }
     }
+
+    @Test func antigravity() throws {
+        // Bare `~/.gemini` belongs to Gemini CLI and must not falsely detect Antigravity.
+        let bareGemini = try home([".gemini"])
+        let i = AntigravityIntegration()
+        #expect(!i.isDetected(home: bareGemini))
+
+        for marker in [".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-ide", ".local/bin/agy"] {
+            let h = try home([marker])
+            #expect(i.isDetected(home: h), "expected detection for \(marker)")
+        }
+
+        let h = try home([".gemini/antigravity"])
+        let f = h.appendingPathComponent(".gemini/config/hooks.json")
+
+        // Round-trip when hooks.json didn't exist before (uninstall deletes the file we created).
+        try roundTrip(i, h, [f])
+        #expect(!FileManager.default.fileExists(atPath: f.path))
+
+        // Preserves foreign top-level hooks untouched.
+        try write(#"{"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./lint.sh"}]}]}}"#, f)
+        try Installer.apply(try i.plan(install: true, home: h, yaak: yaak))
+        let root = try json(f)
+        #expect(root["my-linter"] != nil)
+        let spec = root[AntigravityIntegration.hookName] as! [String: Any]
+        #expect(spec["enabled"] as? Bool == true)
+
+        // Flat events take direct handler objects; tool events take matcher + hooks groups.
+        for e in ["SessionStart", "PreInvocation", "Stop"] {
+            let arr = spec[e] as! [[String: Any]]
+            #expect(arr.count == 1)
+            #expect(arr[0]["type"] as? String == "command")
+            #expect(arr[0]["matcher"] == nil)
+            let cmd = arr[0]["command"] as! String
+            #expect(HookCommand.isOurs(cmd))
+            if e == "Stop" {
+                #expect(cmd.contains(#""decision":"allow""#))
+            } else {
+                #expect(cmd.contains("echo '{}'"))
+            }
+            // Verify every generated shell command parses cleanly under /bin/sh.
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-n", "-c", cmd]
+            try p.run(); p.waitUntilExit()
+            #expect(p.terminationStatus == 0)
+        }
+        for e in ["PreToolUse", "PostToolUse"] {
+            let groups = spec[e] as! [[String: Any]]
+            #expect(groups.count == 1 && groups[0]["matcher"] as? String == "*")
+            let inner = groups[0]["hooks"] as! [[String: Any]]
+            #expect(inner.count == 1)
+            let cmd = inner[0]["command"] as! String
+            #expect(HookCommand.isOurs(cmd))
+            if e == "PreToolUse" {
+                #expect(cmd.contains(#""decision":"allow""#))
+            } else {
+                #expect(cmd.contains("echo '{}'"))
+            }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-n", "-c", cmd]
+            try p.run(); p.waitUntilExit()
+            #expect(p.terminationStatus == 0)
+        }
+        #expect(i.status(home: h, yaak: yaak) == .installed)
+        #expect(try i.plan(install: true, home: h, yaak: yaak).isEmpty)
+        #expect(i.status(home: h, yaak: "/other/yaak") == .outdated)
+
+        // User disables our hook in Antigravity: reported as needsAuthorization, preserved on update.
+        var disabled = root
+        var disabledSpec = spec
+        disabledSpec["enabled"] = false
+        disabled[AntigravityIntegration.hookName] = disabledSpec
+        try write(try JSONFile.render(disabled), f)
+        #expect(i.status(home: h, yaak: yaak) == .needsAuthorization)
+        #expect(!i.pendingSteps(home: h).isEmpty)
+        try Installer.apply(try i.plan(install: true, home: h, yaak: "/new/yaak"))
+        let updated = try json(f)[AntigravityIntegration.hookName] as! [String: Any]
+        #expect(updated["enabled"] as? Bool == false)
+
+        // Uninstall restores the foreign hook intact.
+        try Installer.apply(try i.plan(install: false, home: h, yaak: "/new/yaak"))
+        let after = try json(f)
+        #expect(after["my-linter"] != nil && after[AntigravityIntegration.hookName] == nil)
+        #expect(i.status(home: h) == .notInstalled)
+
+        // Refuses to overwrite a foreign hook that happens to use the name "yaakanban".
+        try write(#"{"yaakanban":{"Stop":[{"type":"command","command":"./custom.sh"}]}}"#, f)
+        #expect(throws: IntegrationError.self) { try i.plan(install: true, home: h, yaak: yaak) }
+        #expect(throws: IntegrationError.self) { try i.plan(install: false, home: h, yaak: yaak) }
+
+        // A custom-agent hook calling `yaak hook` under another top-level name must not count as
+        // the built-in Antigravity integration being installed.
+        try write(#"{"my-custom-bot":{"Stop":[{"type":"command","command":"'\(yaak)' hook custom stop --id my-bot"}]}}"#, f)
+        #expect(!i.isInstalled(home: h))
+        #expect(i.status(home: h, yaak: yaak) == .notInstalled)
+    }
 }

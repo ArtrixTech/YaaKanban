@@ -28,6 +28,7 @@ final class AppModel {
     @ObservationIgnored let notifier = Notifier()
     @ObservationIgnored lazy var jumper = TerminalJumper(settings: settings)
     @ObservationIgnored private let scanner = ClaudeSessionScanner()
+    @ObservationIgnored private let antigravityIndex = AntigravityIndex()
     /// Opt-in anonymous daily reports (off unless the user turned them on).
     let telemetry: TelemetryReporter
     let updater = Updater()
@@ -37,6 +38,10 @@ final class AppModel {
     private(set) var integrationIssues: [AgentKind: [String]] = [:]
     /// Agents found on this Mac without our hooks: their sessions show only what a scan can see.
     private(set) var unhookedAgents: Set<AgentKind> = []
+    /// Newly detected supported agents without hooks yet, surfaced as a dismissible reminder.
+    private(set) var pendingNewAgents: [AgentKind] = []
+    /// Outcome of the latest integration install/uninstall (shown in Settings › Agent integrations).
+    var integrationMessage: String?
     /// User-defined custom agent profiles loaded from `paths.customAgents`.
     private(set) var customAgents: [CustomAgent] = []
     /// No integration installed at all: the panel and menu point to the setup guide.
@@ -290,6 +295,7 @@ final class AppModel {
         } catch {
             serverError = "History unavailable: \(error)"
         }
+        syncAllAntigravityMetadata(alert: false)
         beginActivity()
         // Sessions that were live when the app quit may have ended meanwhile.
         tick()
@@ -311,15 +317,24 @@ final class AppModel {
         notifier.onAction = { [weak self] key, requestId, action in
             self?.handleNotificationAction(key: key, requestId: requestId, action: action)
         }
+        notifier.onNewAgentAction = { [weak self] action in
+            self?.handleNewAgentNotification(action)
+        }
         notifier.setUp()
 
-        checkIntegrations()
+        checkIntegrations(notifyNewAgents: false)
         if !settings.setupDone {
             // Someone who already connected agents (an older version) needs no guide.
             if noIntegrations { showSetupAtLaunch = true } else { settings.setupDone = true }
         }
-        // Without the guide nothing else asks; asking again is a no-op.
-        if !showSetupAtLaunch { notifier.requestAuthorization() }
+        // Settle pending new-agent reminders now that `setupDone` is finalized, and post any
+        // system notification only after notification authorization has been requested.
+        if !showSetupAtLaunch {
+            checkIntegrations(notifyNewAgents: false)
+            notifier.requestAuthorization { [weak self] _ in
+                Task { @MainActor in self?.checkIntegrations() }
+            }
+        }
         timers.append(Timer(timeInterval: 10, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         })
@@ -337,6 +352,16 @@ final class AppModel {
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.awaySince = self?.awaySince ?? Date() }
+        }
+        // Notice newly installed agent apps shortly after their first launch creates their config directory.
+        ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated {
+                guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let bid = app.bundleIdentifier, Self.watchedAgentBundles.contains(bid) else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    Task { @MainActor in self?.checkIntegrations() }
+                }
+            }
         }
         // Auto review: on switching apps at once, then every second while a terminal is in front.
         // Also poll Claude PID files at 1 Hz while a Claude session waits on input, so approving or
@@ -405,17 +430,28 @@ final class AppModel {
         (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
 
-    /// Re-reads each installed integration's authorization state from the agents' own files.
-    func checkIntegrations() {
+    private static let watchedAgentBundles: Set<String> = [
+        TerminalJumper.antigravityBundleId, TerminalJumper.antigravityIDEBundleId,
+        TerminalJumper.codexBundleId, "com.todesktop.230313mzl4w4u92", "com.exafunction.windsurf",
+    ]
+
+    /// Re-reads each installed integration's authorization state from the agents' own files,
+    /// and spots newly installed supported agents that don't have YaaKanban hooks yet.
+    func checkIntegrations(notifyNewAgents: Bool = true) {
         let home = Paths.home()
         var issues: [AgentKind: [String]] = [:]
         var unhooked: Set<AgentKind> = []
+        var detected: [AgentKind] = []
         var installed = 0
         for i in Integrations.all {
             guard i.isInstalled(home: home) else {
-                if i.isDetected(home: home) { unhooked.insert(i.agent) }
+                if i.isDetected(home: home) {
+                    detected.append(i.agent)
+                    unhooked.insert(i.agent)
+                }
                 continue
             }
+            detected.append(i.agent)
             installed += 1
             let steps = i.pendingSteps(home: home)
             if !steps.isEmpty { issues[i.agent] = steps }
@@ -423,9 +459,81 @@ final class AppModel {
         let loadedCustom = CustomAgentStore.load(from: paths.customAgents)
         if loadedCustom != customAgents { customAgents = loadedCustom }
         let hasCustom = !customAgents.isEmpty || sessions.values.contains { $0.agent == .custom && $0.hooked }
+        let noneInstalled = installed == 0 && !hasCustom
         if issues != integrationIssues { integrationIssues = issues }
         if unhooked != unhookedAgents { unhookedAgents = unhooked }
-        if (installed == 0 && !hasCustom) != noIntegrations { noIntegrations = (installed == 0 && !hasCustom) }
+        if noneInstalled != noIntegrations { noIntegrations = noneInstalled }
+
+        let res = NewAgentDetector.evaluate(
+            detected: detected, uninstalled: unhooked, known: settings.knownDetectedAgents,
+            setupDone: settings.setupDone, remindEnabled: settings.remindNewAgents
+        )
+        if res.known != settings.knownDetectedAgents { settings.knownDetectedAgents = res.known }
+        if res.pending != pendingNewAgents { pendingNewAgents = res.pending }
+
+        let oldNotified = settings.notifiedNewAgents
+        let pendingRaw = Set(res.pending.map(\.rawValue))
+        let pruned = oldNotified.intersection(pendingRaw)
+        if pruned != oldNotified { settings.notifiedNewAgents = pruned }
+
+        if res.pending.isEmpty {
+            if !oldNotified.isEmpty { notifier.withdrawNewAgentNotice() }
+        } else if notifyNewAgents {
+            let unnotified = res.pending.filter { !pruned.contains($0.rawValue) }
+            if !unnotified.isEmpty {
+                settings.notifiedNewAgents.formUnion(unnotified.map(\.rawValue))
+                notifier.postNewAgents(res.pending)
+            } else if pruned != oldNotified {
+                // Some previously announced agent was installed/dismissed: clear the stale banner.
+                notifier.withdrawNewAgentNotice()
+            }
+        }
+    }
+
+    /// Installs hooks for newly detected agents; opens Settings if any failed or still need approval.
+    func installNewAgents(_ agents: [AgentKind]) {
+        var needsSettings = false
+        var messages: [String] = []
+        for a in agents {
+            guard let i = Integrations.named(a) else { continue }
+            messages.append(applyIntegration(i, install: true))
+            if unhookedAgents.contains(a) || integrationIssues[a] != nil { needsSettings = true }
+        }
+        if !messages.isEmpty { integrationMessage = messages.joined(separator: "\n") }
+        if pendingNewAgents.isEmpty { notifier.withdrawNewAgentNotice() }
+        if needsSettings {
+            settingsTab = .agents
+            AppWindows.open(.settings)
+        }
+    }
+
+    /// Dismisses the reminder for `agents` (or all pending ones) and remembers them so they don't nag again.
+    func dismissNewAgents(_ agents: [AgentKind]? = nil) {
+        let targets = agents ?? pendingNewAgents
+        guard !targets.isEmpty else { return }
+        let hadNotified = !settings.notifiedNewAgents.isEmpty
+        let ack = NewAgentDetector.acknowledge(targets, known: settings.knownDetectedAgents, pending: pendingNewAgents)
+        settings.knownDetectedAgents = ack.known
+        pendingNewAgents = ack.pending
+        for a in targets { settings.notifiedNewAgents.remove(a.rawValue) }
+        if hadNotified { notifier.withdrawNewAgentNotice() }
+    }
+
+    private func handleNewAgentNotification(_ action: Notifier.NewAgentAction) {
+        notificationActedAt = Date()
+        switch action {
+        case .install(let agents):
+            let actionable = agents.filter { pendingNewAgents.contains($0) && unhookedAgents.contains($0) }
+            if actionable.isEmpty {
+                settingsTab = .agents
+                AppWindows.open(.settings)
+            } else {
+                installNewAgents(actionable)
+            }
+        case .openSettings:
+            settingsTab = .agents
+            AppWindows.open(.settings)
+        }
     }
 
     // MARK: Custom agents
@@ -575,8 +683,18 @@ final class AppModel {
         }
     }
 
-    /// The guide was finished or closed: it stays closed, and notifications are asked for if not yet.
+    /// The guide was finished or closed: it stays closed, all agents just shown in it count as seen,
+    /// and notifications are asked for if not yet.
     func finishSetup() {
+        let home = Paths.home()
+        var seen = settings.knownDetectedAgents ?? []
+        for i in Integrations.all where i.isDetected(home: home) || i.isInstalled(home: home) {
+            seen.insert(i.agent.rawValue)
+        }
+        settings.knownDetectedAgents = seen
+        pendingNewAgents = []
+        settings.notifiedNewAgents = []
+        notifier.withdrawNewAgentNotice()
         settings.setupDone = true
         notifier.requestAuthorization()
     }
@@ -638,15 +756,90 @@ final class AppModel {
         }
         var key: String?
         for ev in Normalizer.normalize(env) {
-            if case .backgroundStart = ev.kind, !settings.claudeBackgroundAgents { continue }
-            key = update(SessionState.key(ev.agent, ev.sessionId, customAgentId: ev.customAgentId), alert: alert) { old in
-                var s = SessionReducer.apply(ev, to: old)
-                // Another agent started it as a tool: it works for that one, from its first turn on.
-                if s.parentId == nil, old?.turns.isEmpty ?? true, let pids = env.ancestorPids {
-                    s.parentId = CallerLink.caller(of: s, ancestors: pids, among: sessions.values)
+            if case .backgroundStart = ev.kind, ev.agent == .claudeCode, !settings.claudeBackgroundAgents { continue }
+            let sessionKey = SessionState.key(ev.agent, ev.sessionId, customAgentId: ev.customAgentId)
+            let hadParent = sessions[sessionKey]?.parentId != nil
+            var scheduleAntigravityRecheck = false
+            key = update(sessionKey, alert: alert) { old in
+                var base = old
+                if ev.agent == .antigravity {
+                    // Antigravity fires `Stop` when a turn pauses to wait for background commands,
+                    // subagents, workflows, or timers, while keeping `not_fully_idle = 1` in
+                    // `conversation_summaries.db`. Hold the turn as running until `not_fully_idle` clears.
+                    var probe = old ?? SessionState(agent: .antigravity, sessionId: ev.sessionId, at: ev.at)
+                    if probe.transcriptPath == nil { probe.transcriptPath = ev.transcriptPath }
+                    if let summary = antigravityIndex.summary(for: probe) {
+                        switch ev.kind {
+                        case .turnEnd:
+                            if summary.isBackgroundWorking {
+                                var s0 = old ?? probe
+                                if !(s0.backgroundTasks ?? []).contains(AntigravityIndex.backgroundTaskId) {
+                                    s0.backgroundTasks = (s0.backgroundTasks ?? []) + [AntigravityIndex.backgroundTaskId]
+                                }
+                                base = s0
+                                scheduleAntigravityRecheck = true
+                            } else if var s0 = old, s0.backgroundTasks?.contains(AntigravityIndex.backgroundTaskId) == true {
+                                s0.backgroundTasks?.removeAll { $0 == AntigravityIndex.backgroundTaskId }
+                                if s0.backgroundTasks?.isEmpty == true { s0.backgroundTasks = nil }
+                                base = s0
+                            }
+                        case .interrupted:
+                            if !summary.isBackgroundWorking, var s0 = old,
+                               s0.backgroundTasks?.contains(AntigravityIndex.backgroundTaskId) == true {
+                                s0.backgroundTasks?.removeAll { $0 == AntigravityIndex.backgroundTaskId }
+                                if s0.backgroundTasks?.isEmpty == true { s0.backgroundTasks = nil }
+                                base = s0
+                            }
+                        default:
+                            break
+                        }
+                    }
                 }
-                if env.calledByAgent == true { s.calledByAgent = true }
+                var s = SessionReducer.apply(ev, to: base)
+                // Another agent started it as a tool: it works for that one, from its first turn on.
+                if s.parentId == nil, old?.turns.isEmpty ?? true {
+                    s.parentId = CallerLink.caller(
+                        of: s,
+                        ancestors: env.ancestorPids ?? [],
+                        callerSessionId: env.callerSessionId,
+                        among: sessions.values
+                    ) { self.antigravityParentKey(forSessionKey: $0) }
+                }
+                if s.agent == .antigravity {
+                    if s.parentId == nil, let root = antigravityIndex.rootParentId(for: s), root != s.sessionId {
+                        let dbParent = SessionState.key(.antigravity, root)
+                        s.parentId = CallerLink.rootCaller(from: dbParent, excluding: s.id, among: sessions.values) {
+                            self.antigravityParentKey(forSessionKey: $0)
+                        }
+                    }
+                    if let summary = antigravityIndex.summary(for: s) {
+                        if let t = summary.title, t != s.peek?.title {
+                            var peek = s.peek ?? TranscriptPeek()
+                            peek.title = t
+                            s.peek = peek
+                        }
+                        if summary.killed,
+                           let ended = AntigravityIndex.reconcile(s, summary: summary, now: ev.at, isAlive: ProcessUtil.isAlive) {
+                            s = ended
+                        }
+                    }
+                }
+                if env.calledByAgent == true || (env.callerSessionId != nil && env.callerSessionId != s.id) {
+                    s.calledByAgent = true
+                }
                 return s
+            }
+            if !hadParent, let pk = sessions[sessionKey]?.parentId {
+                reparentChildren(of: sessionKey, to: pk)
+            }
+            if scheduleAntigravityRecheck {
+                // If `Stop` raced `conversation_summaries.db` flipping `not_fully_idle` to 0 on a
+                // normal turn, recheck quickly so the card settles without waiting for the 5 s scan.
+                for delay in [0.7, 2.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.syncAntigravityState(for: sessionKey, alert: alert)
+                    }
+                }
             }
         }
         if let key { linkParent(key) }
@@ -812,6 +1005,7 @@ final class AppModel {
             update(k, alert: sessions[k].map { !$0.hooked } ?? false) { SessionReducer.apply(ev, to: $0) }
         }
         for s in sessions.values where s.parentId == nil && s.status != .ended { linkParent(s.id) }
+        syncAllAntigravityMetadata(alert: true)
         dropUnlistedTasks()
         // Titles for every live session; for unhooked ones also the latest prompt and reply.
         var transcripts: [(key: String, url: URL, at: Date)] = []
@@ -859,8 +1053,8 @@ final class AppModel {
                 update(key, alert: false) { s in
                     guard var s else { return nil }
                     s.usage = r.usage
-                    // Claude's reply comes from the transcript peek; Codex has none, so use the tally's.
-                    if s.agent == .codex {
+                    // Claude's reply comes from the transcript peek; Codex and Antigravity have none, so use the tally's.
+                    if s.agent == .codex || s.agent == .antigravity {
                         var p = s.peek ?? TranscriptPeek()
                         p.lastReply = r.lastReply
                         s.peek = p
@@ -1136,30 +1330,116 @@ final class AppModel {
     /// Transcripts already read for a parent link (the header is written once, at start).
     @ObservationIgnored private var linkChecked: Set<String> = []
 
-    /// Links a sub-agent session to its parent, from the transcript header.
+    /// Links a sub-agent session to its parent (from pi's transcript header or Antigravity's
+    /// `conversation_summaries.db`).
     private func linkParent(_ key: String) {
-        guard !linkChecked.contains(key), let s = sessions[key], s.parentId == nil, s.agent == .pi,
-              let path = s.transcriptPath else { return }
-        let url = URL(fileURLWithPath: path)
-        // Not written yet: try again on the next event or scan.
-        guard let header = SubagentLink.header(transcript: url) else { return }
-        linkChecked.insert(key)
-        guard let parent = header.parentSession else { return }
-        let pk = SessionState.key(s.agent, parent)
-        guard pk != key else { return }
-        update(key, alert: false) { s in
-            guard var s else { return nil }
-            s.parentId = pk
-            return s
+        guard !linkChecked.contains(key), let s = sessions[key], s.parentId == nil else { return }
+        switch s.agent {
+        case .pi:
+            guard let path = s.transcriptPath else { return }
+            let url = URL(fileURLWithPath: path)
+            // Not written yet: try again on the next event or scan.
+            guard let header = SubagentLink.header(transcript: url) else { return }
+            linkChecked.insert(key)
+            guard let parent = header.parentSession else { return }
+            let pk = SessionState.key(s.agent, parent)
+            guard pk != key else { return }
+            update(key, alert: false) { s in
+                guard var s else { return nil }
+                s.parentId = pk
+                return s
+            }
+            reparentChildren(of: key, to: pk)
+        case .antigravity:
+            // O(1) lookup against the mtime-cached `conversation_summaries.db` index; don't cache
+            // negative results in `linkChecked` so a row whose metadata lands after its initial
+            // insert still links on the next event or scan.
+            guard let root = antigravityIndex.rootParentId(for: s), root != s.sessionId else { return }
+            let dbParent = SessionState.key(.antigravity, root)
+            guard let pk = CallerLink.rootCaller(from: dbParent, excluding: key, among: sessions.values, resolveParent: {
+                self.antigravityParentKey(forSessionKey: $0)
+            }) else { return }
+            update(key, alert: false) { s in
+                guard var s else { return nil }
+                s.parentId = pk
+                return s
+            }
+            reparentChildren(of: key, to: pk)
+        default:
+            return
         }
+    }
+
+    /// Resolves an Antigravity session key (`antigravity:<uuid>`) to its root folding parent key
+    /// via `conversation_summaries.db`, so CLI agents launched by an Antigravity subagent or
+    /// workflow worker fold directly under the visible top-level card.
+    private func antigravityParentKey(forSessionKey key: String) -> String? {
+        let prefix = "\(AgentKind.antigravity.rawValue):"
+        guard key.hasPrefix(prefix) else { return nil }
+        let convId = String(key.dropFirst(prefix.count))
+        guard !convId.isEmpty else { return nil }
+        let root = sessions[key].flatMap { antigravityIndex.rootParentId(for: $0) }
+            ?? antigravityIndex.rootParentId(ofConversationId: convId)
+        guard let root, root != convId else { return nil }
+        return SessionState.key(.antigravity, root)
+    }
+
+    /// Keeps sub-agent nesting one level deep when a session that already had children is itself
+    /// folded under a root parent (e.g. an Antigravity subagent that ran `claude -p`).
+    private func reparentChildren(of oldParent: String, to rootParent: String) {
+        guard oldParent != rootParent else { return }
+        for child in sessions.values where child.parentId == oldParent && child.id != rootParent {
+            update(child.id, alert: false) { s in
+                guard var s, s.parentId == oldParent else { return nil }
+                s.parentId = rootParent
+                return s
+            }
+        }
+    }
+
+    /// Refreshes real conversation titles, subagent parent links, and lifecycle state for
+    /// Antigravity sessions from `conversation_summaries.db` (cached by DB + WAL mtime).
+    private func syncAllAntigravityMetadata(alert: Bool) {
+        for key in Array(sessions.keys) {
+            guard let s = sessions[key], s.agent == .antigravity else { continue }
+            if s.parentId == nil { linkParent(key) }
+            if let t = antigravityIndex.title(for: s), t != s.peek?.title {
+                var peek = s.peek ?? TranscriptPeek()
+                peek.title = t
+                setPeek(key, peek)
+            }
+            syncAntigravityState(for: key, alert: alert)
+        }
+    }
+
+    /// Reconciles an Antigravity session's lifecycle state (killed subagents, held background work,
+    /// and missed-Stop idle turns) against `conversation_summaries.db`.
+    private func syncAntigravityState(for key: String, alert: Bool) {
+        guard let s = sessions[key], s.agent == .antigravity,
+              let summary = antigravityIndex.summary(for: s) else { return }
+        let now = Date()
+        guard let next = AntigravityIndex.reconcile(s, summary: summary, now: now, isAlive: ProcessUtil.isAlive) else { return }
+        // Re-holding an idle turn (`idle -> running`) or ending a killed one must not alert.
+        let shouldAlert = alert && next.status == .idle
+        update(key, alert: shouldAlert) { cur in
+            guard let cur else { return nil }
+            return AntigravityIndex.reconcile(cur, summary: summary, now: now, isAlive: ProcessUtil.isAlive)
+        }
+    }
+
+    /// Resolves the top-level Antigravity conversation (and optional `/btw` side-question tab)
+    /// to focus in the desktop app.
+    private func antigravityJumpTarget(for s: SessionState) -> AntigravityJumpTarget? {
+        guard s.agent == .antigravity else { return nil }
+        return antigravityIndex.jumpTarget(for: s)
     }
 
     // MARK: User actions
 
-    /// Turning background-agent tracking off forgets the agents still out; the stuck check then
+    /// Turning background-agent tracking off forgets Claude's agents still out; the stuck check then
     /// finishes sessions with nothing after their stopped turn (others go stuck on silence).
     func forgetBackgroundTasks() {
-        for key in sessions.keys where sessions[key]?.backgroundTasks != nil {
+        for key in sessions.keys where sessions[key]?.agent == .claudeCode && sessions[key]?.backgroundTasks != nil {
             update(key, alert: false) { s in
                 guard var s else { return nil }
                 s.backgroundTasks = nil
@@ -1199,24 +1479,27 @@ final class AppModel {
         markRead(key)
         guard let s = sessions[key] else { return }
         record([ActivityRow(at: Date(), session: key, kind: .focus)])
-        guard Self.isGone(s) else { telemetry.count(.jump(s.terminal)); jumper.jump(to: s); return }
+        let agTarget = antigravityJumpTarget(for: s)
+        guard Self.isGone(s) else { telemetry.count(.jump(s.terminal)); jumper.jump(to: s, antigravityTarget: agTarget); return }
         let runners = waveRunners(for: s)
         let cmd = resumeCommand(for: s)
         let agentName = displayName(for: s)
         let name = s.terminal?.termProgram.flatMap(TerminalJumper.app(forTermProgram:))?.localizedName ?? String(localized: "Terminal")
-        let why: String? = s.terminal?.isWave == true && runners.isEmpty ? String(localized: "Wave’s authorization has expired")
+        let isDesktopApp = s.isAntigravityApp || TerminalJumper.codexAppThread(s) != nil
+        let why: String? = !isDesktopApp && s.terminal?.isWave == true && runners.isEmpty ? String(localized: "Wave’s authorization has expired")
             : TerminalJumper.runsResume(s, resumeCommand: cmd) ? nil
             : cmd == nil && s.agent == .custom ? String(localized: "No resume command is configured for \(agentName)")
             : s.terminal?.termProgram == "waveterm" ? String(localized: "It’s not known which Wave tab it was in")
             : String(localized: "\(name) doesn’t accept typed-in commands from other apps")
-        Self.reopenAlert(s, agentName: agentName, cannotRun: why.map { ($0, name) }).runLater { [self] answer in
+        let canCopy = cmd != nil
+        Self.reopenAlert(s, agentName: agentName, canCopy: canCopy, cannotRun: why.map { ($0, name) }).runLater { [self] answer in
             switch answer {
             case .alertFirstButtonReturn:
                 telemetry.count(.resume)
-                jumper.resume(s, resumeCommand: cmd, agentName: agentName, wave: runners) {
+                jumper.resume(s, resumeCommand: cmd, agentName: agentName, antigravityTarget: agTarget, wave: runners) {
                     Self.tellResumeFailed(s, agentName: agentName)
                 }
-            case .alertSecondButtonReturn:
+            case .alertSecondButtonReturn where canCopy:
                 telemetry.count(.resume)
                 copyResume(s)
             default: break
@@ -1251,7 +1534,7 @@ final class AppModel {
     }
 
     /// `cannotRun`: why the command can't be typed in for the user, and the terminal to go to.
-    private static func reopenAlert(_ s: SessionState, agentName: String, cannotRun: (why: String, app: String)?) -> NSAlert {
+    private static func reopenAlert(_ s: SessionState, agentName: String, canCopy: Bool, cannotRun: (why: String, app: String)?) -> NSAlert {
         let alert = NSAlert()
         if let icon = BrandMark.image { alert.icon = icon }
         alert.messageText = String(localized: "\(agentName) is no longer running")
@@ -1263,18 +1546,25 @@ final class AppModel {
             // The Codex app keeps the thread: reopening it is opening the app at that conversation.
             alert.informativeText = String(localized: "Open this conversation in the Codex app?")
             alert.addButton(withTitle: String(localized: "Open in Codex"))
+        } else if TerminalJumper.antigravityAppURL(for: s) != nil {
+            alert.informativeText = String(localized: "Open this conversation in Antigravity?")
+            alert.addButton(withTitle: String(localized: "Open in Antigravity"))
         } else {
             alert.informativeText = String(localized: "Reopen this session in its original terminal?")
             alert.addButton(withTitle: String(localized: "Reopen"))
         }
-        alert.addButton(withTitle: String(localized: "Copy Resume Command"))
+        if canCopy { alert.addButton(withTitle: String(localized: "Copy Resume Command")) }
         alert.addButton(withTitle: String(localized: "Cancel"))
         return alert
     }
 
-    /// The agent is no longer running this session: it ended, or its process died (a crashed terminal).
+    /// The agent is no longer running this session: it ended, its host desktop app is not running
+    /// (for Antigravity App/IDE and Codex App, whose conversations survive app restarts and reboots),
+    /// or its CLI process died (a crashed terminal).
     static func isGone(_ s: SessionState) -> Bool {
-        s.status == .ended || s.agentPid.map { !ProcessUtil.isAlive($0) } ?? false
+        s.isGone(isProcessAlive: ProcessUtil.isAlive) {
+            TerminalJumper.hostDesktopAppRunning(for: s)
+        }
     }
 
     /// Ends a session on the boards: it stays in history and comes back if the agent needs the user.

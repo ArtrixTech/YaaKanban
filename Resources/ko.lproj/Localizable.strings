@@ -66,7 +66,6 @@
 "Droid runs no hooks in untrusted folders: choose to trust the folder the first time you open droid in a project." = "Droid는 신뢰하지 않는 폴더에서 훅을 실행하지 않습니다. 프로젝트에서 droid를 처음 열 때 폴더를 신뢰하도록 선택하세요.";
 "Droid has hooksDisabled set to true (~/.factory/settings.json or hooks.json), so it runs no hooks." = "Droid의 hooksDisabled가 true로 설정되어 있어(~/.factory/settings.json 또는 hooks.json) 훅을 실행하지 않습니다.";
 "Re-enable them with /hooks in droid, or remove the setting, then come back here." = "droid에서 /hooks로 다시 활성화하거나 해당 설정을 제거한 다음, 여기로 돌아오세요.";
-"ZCode reads its hook config when a session starts: only sessions opened after installing will report." = "ZCode는 세션이 시작될 때 훅 설정을 읽습니다. 설치 후 새로 연 세션만 보고됩니다.";
 "ZCode's main hook switch is off (hooks.enabled in ~/.zcode/cli/config.json)." = "ZCode의 기본 훅 스위치가 꺼져 있습니다(~/.zcode/cli/config.json의 hooks.enabled).";
 "Turn it on in ZCode under Settings → Hooks, or set hooks.enabled to true, then come back here." = "ZCode의 설정 → Hooks에서 켜거나 hooks.enabled를 true로 설정한 다음, 여기로 돌아오세요.";
 "YaaKanban's %@ hooks are disabled in ZCode." = "ZCode에서 YaaKanban의 %@ 훅이 비활성화되어 있습니다.";
@@ -546,3 +545,27 @@
 "Unregistered" = "미등록";
 "Use `{session_id}` as a placeholder; it is shell-quoted automatically when resuming." = "`{session_id}`를 자리 표시자로 사용하세요. 재개 시 자동으로 셸 이스케이프됩니다.";
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanban 범용 JSON 및 CLI 플래그(`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`).";
+
+/* Antigravity & new-agent reminders */
+"Tool approvals stay in Antigravity; questions still show as needs input." = "도구 승인은 Antigravity에서 처리되며 질문은 입력 필요로 표시됩니다.";
+"YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "Antigravity(~/.gemini/config/hooks.json)에서 YaaKanban 훅이 비활성화되어 있습니다.";
+"Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "Antigravity의 Customizations → Hooks에서 다시 활성화하거나 \"enabled\": true로 설정한 뒤 여기로 돌아오세요.";
+"Install Hook" = "훅 설치";
+"New agent detected — %@" = "새 에이전트 감지됨 — %@";
+"%@ was found on this Mac. Install its YaaKanban hook to track sessions?" = "이 Mac에서 %@이(가) 발견되었습니다. 세션을 추적하려면 YaaKanban 훅을 설치할까요?";
+"%lld new agents detected" = "새 에이전트 %lld개 감지됨";
+"%@ were found on this Mac. Update hooks in Settings to track their sessions?" = "이 Mac에서 %@이(가) 발견되었습니다. 설정에서 훅을 업데이트하여 세션을 추적할까요?";
+"Open this conversation in Antigravity?" = "이 대화를 Antigravity에서 열까요?";
+"Open in Antigravity" = "Antigravity에서 열기";
+"New agent detected: %@" = "새 에이전트 감지됨: %@";
+"Dismiss" = "닫기";
+"New agent: %@" = "새 에이전트: %@";
+"%lld new agents found" = "새 에이전트 %lld개 발견";
+"Update…" = "업데이트…";
+"New agent detected: %@. Update hooks to track sessions?" = "새 에이전트가 감지되었습니다: %@. 세션을 추적하도록 훅을 업데이트할까요?";
+"Install All" = "모두 설치";
+"Remind when a new agent is detected" = "새 에이전트 감지 시 알림";
+"Notifies you to install hooks when a supported agent is newly found on this Mac." = "이 Mac에서 지원되는 에이전트가 새로 발견되면 훅 설치를 알려줍니다.";
+"No sessions yet" = "아직 세션 없음";
+"1 session · %lld active" = "세션 1개 · %lld개 활성";
+"%lld sessions · %lld active" = "세션 %lld개 · %lld개 활성";

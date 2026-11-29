@@ -323,6 +323,7 @@ struct AgentLogo: View {
         case .cline: "cline"
         case .omp: "omp"
         case .windsurf: "windsurf"
+        case .antigravity: "antigravity"
         case .custom: nil
         }
         guard let file,

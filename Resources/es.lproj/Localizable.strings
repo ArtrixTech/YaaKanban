@@ -66,7 +66,6 @@
 "Droid runs no hooks in untrusted folders: choose to trust the folder the first time you open droid in a project." = "Droid no ejecuta hooks en carpetas que no son de confianza: elige confiar en la carpeta la primera vez que abras droid en un proyecto.";
 "Droid has hooksDisabled set to true (~/.factory/settings.json or hooks.json), so it runs no hooks." = "Droid tiene hooksDisabled en true (~/.factory/settings.json o hooks.json), así que no ejecuta ningún hook.";
 "Re-enable them with /hooks in droid, or remove the setting, then come back here." = "Vuelve a activarlos con /hooks en droid o elimina el ajuste; después vuelve aquí.";
-"ZCode reads its hook config when a session starts: only sessions opened after installing will report." = "ZCode lee su configuración de hooks al iniciar una sesión: solo informarán las sesiones abiertas después de la instalación.";
 "ZCode's main hook switch is off (hooks.enabled in ~/.zcode/cli/config.json)." = "El interruptor general de hooks de ZCode está desactivado (hooks.enabled en ~/.zcode/cli/config.json).";
 "Turn it on in ZCode under Settings → Hooks, or set hooks.enabled to true, then come back here." = "Actívalo en ZCode en Ajustes → Hooks o pon hooks.enabled en true; después vuelve aquí.";
 "YaaKanban's %@ hooks are disabled in ZCode." = "Los hooks de %@ de YaaKanban están desactivados en ZCode.";
@@ -546,3 +545,27 @@
 "Unregistered" = "Sin registrar";
 "Use `{session_id}` as a placeholder; it is shell-quoted automatically when resuming." = "Usa `{session_id}` como marcador; se entrecomilla automáticamente para la shell al reanudar.";
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "JSON neutro y opciones CLI de YaaKanban (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`).";
+
+/* Antigravity & new-agent reminders */
+"Tool approvals stay in Antigravity; questions still show as needs input." = "Las aprobaciones de herramientas siguen en Antigravity; las preguntas sí aparecen como entrada necesaria.";
+"YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "El hook de YaaKanban está desactivado en Antigravity (~/.gemini/config/hooks.json).";
+"Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "Vuelve a activarlo en Antigravity en Customizations → Hooks (o pon \"enabled\": true) y regresa aquí.";
+"Install Hook" = "Instalar hook";
+"New agent detected — %@" = "Nuevo agente detectado — %@";
+"%@ was found on this Mac. Install its YaaKanban hook to track sessions?" = "Se encontró %@ en este Mac. ¿Instalar su hook de YaaKanban para seguir sesiones?";
+"%lld new agents detected" = "%lld nuevos agentes detectados";
+"%@ were found on this Mac. Update hooks in Settings to track their sessions?" = "Se encontraron %@ en este Mac. ¿Actualizar los hooks en Ajustes para seguir sus sesiones?";
+"Open this conversation in Antigravity?" = "¿Abrir esta conversación en Antigravity?";
+"Open in Antigravity" = "Abrir en Antigravity";
+"New agent detected: %@" = "Nuevo agente detectado: %@";
+"Dismiss" = "Descartar";
+"New agent: %@" = "Nuevo agente: %@";
+"%lld new agents found" = "%lld nuevos agentes encontrados";
+"Update…" = "Actualizar…";
+"New agent detected: %@. Update hooks to track sessions?" = "Nuevo agente detectado: %@. ¿Actualizar hooks para seguir sesiones?";
+"Install All" = "Instalar todo";
+"Remind when a new agent is detected" = "Recordar al detectar un nuevo agente";
+"Notifies you to install hooks when a supported agent is newly found on this Mac." = "Te avisa para instalar hooks cuando se detecta un nuevo agente compatible en este Mac.";
+"No sessions yet" = "Sin sesiones aún";
+"1 session · %lld active" = "1 sesión · %lld activas";
+"%lld sessions · %lld active" = "%lld sesiones · %lld activas";

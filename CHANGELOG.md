@@ -7,6 +7,18 @@ the update.
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-11-29
+
+### Added
+
+- Antigravity support: connects to Antigravity App, CLI (`agy`), and IDE via `~/.gemini/config/hooks.json`, with its official logo, real conversation titles, subagent and workflow-worker folding (with role/task labels), `/btw` side-question titles and host-plus-tab jumping, folding of tool-invoked CLI agents (nested `agy`, `claude -p`, `codex exec`, etc.) under their calling conversation, background-task wait and killed-subagent / idle tracking, token usage and reply tracking, `ask_question` / `ask_permission` needs-input detection, `agy --conversation` CLI resume, and direct conversation jumping in the Antigravity desktop app (sidebar links and `⌘K` picker fallback).
+- New agent detection reminder: when a newly installed supported agent is detected on your Mac without YaaKanban hooks yet, YaaKanban notifies you (system notification with an Install Hook action, dismissible floating-panel banner, menu-bar row, and Settings › Agent integrations banner) so you can update hooks in one click. Toggleable in Settings › Alerts.
+- Settings › Agent integrations now displays built-in agents in a uniform 2-column card grid with per-agent session counts and on-demand caveat popovers so more agents fit cleanly on screen at once.
+
+### Fixed
+
+- Clicking an Antigravity App/IDE or Codex App conversation card after a reboot or app restart no longer prompts that the process is gone when the desktop app is already running; YaaKanban now jumps straight to the conversation instead of checking the stale pre-restart daemon PID.
+
 ## [0.2.8] - 2026-11-26
 
 ### Added

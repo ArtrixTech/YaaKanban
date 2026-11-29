@@ -18,6 +18,7 @@ public enum AgentKind: String, Codable, CaseIterable, Sendable {
     case cline
     case omp
     case windsurf
+    case antigravity
     case custom
 
     public var displayName: String {
@@ -39,6 +40,7 @@ public enum AgentKind: String, Codable, CaseIterable, Sendable {
         case .cline: return "Cline"
         case .omp: return "omp"
         case .windsurf: return "Windsurf"
+        case .antigravity: return "Antigravity"
         case .custom: return "Custom"
         }
     }
@@ -119,9 +121,14 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
     /// Parents of `agentPid`, nearest first, taken while the hook ran (a one-shot agent may be gone
     /// by the time the app reads it). An agent among them called this one as a tool.
     public var ancestorPids: [Int32]?
-    /// The agent runs in a shell another agent opened (Claude Code sets `CLAUDECODE=1` for its
-    /// tools). Holds when the caller is no longer among `ancestorPids` (`nohup … &` reparents).
+    /// The agent runs in a shell another agent opened (Claude Code sets `CLAUDECODE=1`,
+    /// Antigravity sets `ANTIGRAVITY_AGENT=1` for its tools). Holds when the caller is no longer
+    /// among `ancestorPids` (`nohup … &` reparents).
     public var calledByAgent: Bool?
+    /// Session key of the calling agent explicitly named in the tool shell's environment (e.g.
+    /// Antigravity's `ANTIGRAVITY_CONVERSATION_ID`), distinguishing tool-launched CLIs from
+    /// interactive terminals opened by the user inside the same app.
+    public var callerSessionId: String?
     /// Slug identifying which user-defined agent sent the event when `agent == .custom`.
     public var customAgentId: String?
     /// Protocol format override for `.custom` envelopes (`generic` or `claude`).
@@ -129,7 +136,7 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
 
     public init(agent: AgentKind, event: String, receivedAt: Date = Date(), agentPid: Int32? = nil,
                 cwd: String? = nil, terminal: TerminalContext = TerminalContext(), payload: JSONValue = .null,
-                ancestorPids: [Int32]? = nil, calledByAgent: Bool? = nil,
+                ancestorPids: [Int32]? = nil, calledByAgent: Bool? = nil, callerSessionId: String? = nil,
                 customAgentId: String? = nil, customFormat: CustomAgentProtocol? = nil) {
         self.agent = agent
         self.event = event
@@ -140,29 +147,102 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         self.payload = payload
         self.ancestorPids = ancestorPids
         self.calledByAgent = calledByAgent
+        self.callerSessionId = callerSessionId
         self.customAgentId = customAgentId
         self.customFormat = customFormat
     }
 }
 
-/// Agents run as tools of another agent (Claude running `codex exec` through Bash): the caller is a
-/// session whose agent process is an ancestor of this one's.
+/// Agents run as tools of another agent (Claude running `codex exec` through Bash, or Antigravity
+/// running `claude -p` through `run_command`): the caller is a session whose agent process is an
+/// ancestor of this one's, or the session explicitly named by the spawning agent's tool environment.
 public enum CallerLink {
     /// Agents whose hook process is an editor or app that also hosts its terminals; an agent started
     /// in such a terminal by hand is not called by them.
-    static let hosts: Set<AgentKind> = [.cursor, .windsurf]
+    static let hosts: Set<AgentKind> = [.cursor, .windsurf, .antigravity]
 
-    /// Key of the session that called `s`, the nearest ancestor first; nil when it was not called.
-    public static func caller(of s: SessionState, ancestors: [Int32], among sessions: some Collection<SessionState>) -> String? {
-        guard !ancestors.isEmpty else { return nil }
-        let callers = sessions.filter {
-            $0.id != s.id && $0.parentId == nil && $0.status != .ended && !hosts.contains($0.agent) && $0.agentPid != nil
+    /// Caller session key explicitly named by the spawning agent's tool environment, if any.
+    /// Antigravity injects `ANTIGRAVITY_AGENT=1`, `ANTIGRAVITY_CONVERSATION_ID=<id>`, and
+    /// `ANTIGRAVITY_SOURCE_METADATA={"tool":{"conversationId":"<id>",...}}` only on agent tool
+    /// shells, not on interactive terminals opened by the user. A nested `agy` CLI overwrites
+    /// `ANTIGRAVITY_CONVERSATION_ID` with its own new conversation ID when firing its hooks while
+    /// preserving `ANTIGRAVITY_SOURCE_METADATA` intact, so prefer the tool metadata first and fall
+    /// back to `ANTIGRAVITY_CONVERSATION_ID`.
+    public static func envCaller(environment env: [String: String]) -> String? {
+        guard env["ANTIGRAVITY_AGENT"] == "1" else { return nil }
+        if let raw = sourceMetadataConversationId(env["ANTIGRAVITY_SOURCE_METADATA"]) {
+            return SessionState.key(.antigravity, raw)
         }
-        for pid in ancestors where pid != s.agentPid {
-            // One process may host several sessions (after `/clear`); the latest one is calling.
-            if let c = callers.filter({ $0.agentPid == pid }).max(by: { $0.lastEventAt < $1.lastEventAt }) { return c.id }
+        if let raw = env["ANTIGRAVITY_CONVERSATION_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return SessionState.key(.antigravity, raw)
         }
         return nil
+    }
+
+    private static func sourceMetadataConversationId(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        else { return nil }
+        let tool = obj["tool"] as? [String: Any]
+        let candidates: [Any?] = [
+            tool?["conversationId"],
+            tool?["conversation_id"],
+            obj["conversationId"],
+            obj["conversation_id"],
+            obj["rootConversationId"],
+            obj["root_conversation_id"],
+        ]
+        for candidate in candidates {
+            if let id = (candidate as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                return id
+            }
+        }
+        return nil
+    }
+
+    /// Whether the process environment marks this hook as running inside another agent's tool shell.
+    public static func envCalledByAgent(agent: AgentKind, environment env: [String: String]) -> Bool {
+        // Claude Code's own hooks see CLAUDECODE=1 too: it is set for every child.
+        if agent != .claudeCode && env["CLAUDECODE"] == "1" { return true }
+        if agent != .antigravity && env["ANTIGRAVITY_AGENT"] == "1" { return true }
+        return false
+    }
+
+    /// Key of the top-level session that called `s`, or nil when it was not called.
+    /// Prefers a live non-host ancestor process (nearest first); falls back to an explicit
+    /// environment caller (`callerSessionId`), walking parent links up to the root folding session.
+    public static func caller(of s: SessionState, ancestors: [Int32], callerSessionId: String? = nil,
+                              among sessions: some Collection<SessionState>,
+                              resolveParent: (String) -> String? = { _ in nil }) -> String? {
+        if !ancestors.isEmpty {
+            let callers = sessions.filter {
+                $0.id != s.id && $0.parentId == nil && $0.status != .ended && !hosts.contains($0.agent) && $0.agentPid != nil
+            }
+            for pid in ancestors where pid != s.agentPid {
+                // One process may host several sessions (after `/clear`); the latest one is calling.
+                if let c = callers.filter({ $0.agentPid == pid }).max(by: { $0.lastEventAt < $1.lastEventAt }) { return c.id }
+            }
+        }
+        guard let raw = callerSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw != s.id else { return nil }
+        return rootCaller(from: raw, excluding: s.id, among: sessions, resolveParent: resolveParent)
+    }
+
+    /// Follows existing `parentId` links (in `sessions` or via `resolveParent`) up to the root
+    /// folding session, stopping on cycles or self-references.
+    public static func rootCaller(from start: String, excluding selfId: String,
+                                  among sessions: some Collection<SessionState>,
+                                  resolveParent: (String) -> String? = { _ in nil }) -> String? {
+        let byId = Dictionary(sessions.map { ($0.id, $0) }) { _, newest in newest }
+        var cur = start
+        var seen: Set<String> = [selfId, cur]
+        for _ in 0..<8 {
+            let next = byId[cur]?.parentId ?? resolveParent(cur)
+            guard let next, !next.isEmpty, seen.insert(next).inserted else { break }
+            cur = next
+        }
+        return cur == selfId ? nil : cur
     }
 }
 
@@ -192,6 +272,10 @@ public struct AgentEvent: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case sessionStart
         case promptSubmitted(String)
+        /// A model call within a turn (Antigravity's `PreInvocation`): starts a new turn when
+        /// idle or when the user's prompt changed, else keeps the open turn running without
+        /// marking it interrupted.
+        case invocationStart(prompt: String?)
         case toolStart(id: String, name: String, input: JSONValue)
         case toolEnd(id: String, name: String, output: String?, isError: Bool)
         case needsInput(String)
@@ -469,8 +553,64 @@ public struct SessionState: Codable, Equatable, Identifiable, Sendable {
         case .omp: return "omp --resume \(id)"
         // Cascade conversations are resumed inside the editor.
         case .windsurf: return nil
+        // Antigravity CLI (`agy`) resumes by conversation id; desktop app / IDE threads reopen in-app.
+        case .antigravity: return isAntigravityApp ? nil : "agy --conversation \(id)"
         case .custom: return customAgent?.resumeCommand(sessionId: sessionId)
         }
+    }
+
+    /// Whether an Antigravity session ran in the desktop App or IDE (rather than `agy` CLI).
+    /// `transcriptPath` is authoritative when present so apps launched from a terminal don't read as CLI.
+    public var isAntigravityApp: Bool {
+        guard agent == .antigravity else { return false }
+        if let p = transcriptPath {
+            if p.contains("/.gemini/antigravity-cli/") { return false }
+            if p.contains("/.gemini/antigravity/") || p.contains("/.gemini/antigravity-ide/") { return true }
+        }
+        return terminal?.termProgram == nil && terminal?.isWave != true
+    }
+
+    /// Whether this session ran inside the Codex desktop app (hooks carry no terminal context).
+    public var isCodexApp: Bool {
+        agent == .codex && terminal?.termProgram == nil && terminal?.isWave != true && terminal?.tty == nil
+    }
+
+    /// Whether the session's live runtime is gone (clicking should ask to reopen/launch instead of
+    /// jumping straight in).
+    /// - Persistent desktop-app sessions (Antigravity App/IDE, Codex App) share a backend daemon
+    ///   PID that changes across reboots and app restarts while all their conversations stay open
+    ///   in the app; liveness therefore follows the host desktop app (`isHostAppRunning`), not the
+    ///   recorded `agentPid`.
+    /// - Terminal / CLI sessions are individual processes, so liveness follows `agentPid`.
+    public func isGone(isProcessAlive: (Int32) -> Bool, isHostAppRunning: () -> Bool = { false }) -> Bool {
+        if status == .ended { return true }
+        if isAntigravityApp || isCodexApp {
+            return !isHostAppRunning()
+        }
+        return agentPid.map { !isProcessAlive($0) } ?? false
+    }
+
+    /// Whether a link URL (such as an Accessibility `AXURL` from Antigravity's sidebar) points to
+    /// conversation `id` (`/c/<id>`).
+    public static func matchesAntigravityURL(_ raw: String, conversationId id: String) -> Bool {
+        guard !id.isEmpty, !id.contains("/"), !id.contains("?"), !id.contains("#") else { return false }
+        return antigravityConversationId(fromURL: raw) == id
+    }
+
+    /// Extracts `<id>` from an Antigravity conversation route URL (`.../c/<id>`), or `nil` otherwise.
+    public static func antigravityConversationId(fromURL raw: String) -> String? {
+        func extract(_ s: String) -> String? {
+            let path = s.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: { $0 == "?" || $0 == "#" })[0]
+            let comps = path.split(separator: "/")
+            guard comps.count >= 2, comps[comps.count - 2] == "c" else { return nil }
+            let id = String(comps[comps.count - 1])
+            return id.isEmpty ? nil : id
+        }
+        if let url = URL(string: raw) {
+            if let id = extract(url.path) { return id }
+            if let frag = url.fragment, let id = extract(frag) { return id }
+        }
+        return extract(raw)
     }
 
     /// How long an ended session keeps its Wave token, so it can be resumed in its tab.

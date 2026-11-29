@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import YaaCore
 
@@ -1843,6 +1844,235 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(s.tools.count == 1 && s.latestTool?.isRunning == false && s.latestTool?.output == "hi")
         #expect(s.status == .idle)
     }
+
+    @Test func antigravityLifecycleAndMultiStepTurn() {
+        func ag(_ event: String, _ extra: [String: JSONValue] = [:], at: TimeInterval = 0) -> HookEnvelope {
+            var payload: [String: JSONValue] = [
+                "conversationId": .string("conv-123"),
+                "hookEventName": .string(event),
+                "workspacePaths": .array([.string("/tmp/proj")]),
+                "transcriptPath": .string("/tmp/home/.gemini/antigravity/brain/conv-123/.system_generated/logs/transcript.jsonl"),
+                "modelName": .string("gemini-4"),
+            ]
+            for (k, v) in extra { payload[k] = v }
+            return env(.antigravity, event, payload, at: at)
+        }
+
+        // Single user prompt spanning multiple PreInvocation -> PreToolUse -> PostToolUse loops
+        // must stay ONE uninterrupted turn until Stop arrives.
+        let mid = fold([
+            ag("SessionStart", at: 0),
+            ag("PreInvocation", ["invocationNum": .number(0), "lastUserInput": .string("Fix the test")], at: 1),
+            ag("PreToolUse", ["stepIdx": .number(2), "toolCall": .object([
+                "id": .string("tc1"), "name": .string("run_command"),
+                "args": .object(["CommandLine": .string("make test"), "Cwd": .string("/tmp/proj")]),
+            ])], at: 2),
+            ag("PostToolUse", ["stepIdx": .number(2), "error": .string(""), "toolCall": .object([
+                "id": .string("tc1"), "name": .string("run_command"),
+                "args": .object(["CommandLine": .string("make test")]),
+            ])], at: 3),
+            ag("PreInvocation", ["invocationNum": .number(1), "lastUserInput": .string("Fix the test")], at: 4),
+            ag("PreToolUse", ["stepIdx": .number(4), "toolCall": .object([
+                "id": .string("tc2"), "name": .string("replace_file_content"),
+                "args": .object(["TargetFile": .string("/tmp/proj/App.swift")]),
+            ])], at: 5),
+            ag("PostToolUse", ["stepIdx": .number(4), "error": .string("target not found"), "toolCall": .object([
+                "id": .string("tc2"), "name": .string("replace_file_content"),
+                "args": .object(["TargetFile": .string("/tmp/proj/App.swift")]),
+            ])], at: 6),
+        ])
+        #expect(mid.id == "antigravity:conv-123")
+        #expect(mid.cwd == "/tmp/proj" && mid.title == "Fix the test")
+        #expect(mid.turns.count == 1 && mid.turns[0].interrupted == nil && mid.turns[0].endedAt == nil)
+        #expect(mid.tools.count == 2)
+        #expect(mid.tools[0].summary == "make test" && mid.tools[0].isError == false)
+        #expect(mid.tools[1].summary == "/tmp/proj/App.swift" && mid.tools[1].isError == true && mid.tools[1].output == "target not found")
+        #expect(ToolKind.of(mid.tools[0].name, summary: mid.tools[0].summary) == .verify)
+        #expect(ToolKind.of(mid.tools[1].name, summary: mid.tools[1].summary) == .edit)
+
+        // ask_question and ask_permission move the session to needsInput, and PostToolUse resumes it.
+        let asked = fold([
+            ag("PreToolUse", ["toolCall": .object([
+                "id": .string("tc3"), "name": .string("ask_question"),
+                "args": .object(["questions": .array([.object(["question": .string("Which branch?")])])]),
+            ])], at: 7),
+        ], into: mid)
+        #expect(asked.status == .needsInput && asked.needsInputMessage == "Which branch?")
+        let answered = fold([
+            ag("PostToolUse", ["toolCall": .object(["id": .string("tc3"), "name": .string("ask_question"), "args": .object([:])])], at: 8),
+            ag("PreToolUse", ["toolCall": .object([
+                "id": .string("tc4"), "name": .string("ask_permission"),
+                "args": .object(["Action": .string("write"), "Target": .string("/etc/hosts"), "Reason": .string("Update local host entry")]),
+            ])], at: 9),
+        ], into: asked)
+        #expect(answered.status == .needsInput && answered.needsInputMessage == "Update local host entry")
+
+        // Normal Stop finishes the turn as to-review (idle with unreadSince).
+        let done = fold([
+            ag("PostToolUse", ["toolCall": .object(["id": .string("tc4"), "name": .string("ask_permission"), "args": .object([:])])], at: 10),
+            ag("Stop", ["terminationReason": .string("NO_TOOL_CALL"), "fullyIdle": .bool(true)], at: 11),
+        ], into: answered)
+        #expect(done.status == .idle && done.unreadSince == t0.addingTimeInterval(11))
+        #expect(done.turns.count == 1 && done.turns[0].interrupted == nil)
+
+        // A second turn with the exact same prompt text after Stop opens Turn 2 cleanly.
+        let turn2 = fold([
+            ag("PreInvocation", ["invocationNum": .number(0), "lastUserInput": .string("Fix the test")], at: 15),
+        ], into: done)
+        #expect(turn2.turns.count == 2 && turn2.status == .running)
+
+        // USER_CANCELED marks the turn interrupted and sends no done alert.
+        let canceled = fold([
+            ag("Stop", ["terminationReason": .string("USER_CANCELED"), "fullyIdle": .bool(true)], at: 18),
+        ], into: turn2)
+        #expect(canceled.status == .idle && canceled.turns[1].interrupted == true)
+        #expect(Alerts.between(turn2, canceled) == nil)
+
+        // Desktop app session has no CLI resume command even if launched from a terminal; CLI uses `agy --conversation`.
+        #expect(done.isAntigravityApp && done.resumeCommand == nil)
+        var inheritedTerm = done
+        inheritedTerm.terminal = TerminalContext(termProgram: "waveterm", waveBlockId: "b1")
+        #expect(inheritedTerm.isAntigravityApp && inheritedTerm.resumeCommand == nil)
+        var cliSession = done
+        cliSession.transcriptPath = "/tmp/home/.gemini/antigravity-cli/brain/conv-123/.system_generated/logs/transcript.jsonl"
+        #expect(!cliSession.isAntigravityApp && cliSession.resumeCommand == "agy --conversation 'conv-123'")
+        // Without a transcriptPath, terminal presence disambiguates CLI vs desktop app consistently.
+        var noTranscriptApp = SessionState(agent: .antigravity, sessionId: "conv-123", at: t0)
+        #expect(noTranscriptApp.isAntigravityApp && noTranscriptApp.resumeCommand == nil)
+        noTranscriptApp.terminal = TerminalContext(termProgram: "iTerm.app")
+        #expect(!noTranscriptApp.isAntigravityApp && noTranscriptApp.resumeCommand == "agy --conversation 'conv-123'")
+
+        // Parallel tool batch [ask_permission, view_file]: second tool must not clear `.needsInput`
+        // while `ask_permission` is still running.
+        let parallel = fold([
+            ag("PreInvocation", ["invocationNum": .number(0), "lastUserInput": .string("Check files")], at: 20),
+            ag("PreToolUse", ["toolCall": .object([
+                "id": .string("p1"), "name": .string("ask_permission"),
+                "args": .object(["Reason": .string("Allow network access")]),
+            ])], at: 21),
+            ag("PreToolUse", ["toolCall": .object([
+                "id": .string("p2"), "name": .string("view_file"),
+                "args": .object(["AbsolutePath": .string("/tmp/proj/README.md")]),
+            ])], at: 22),
+            ag("PostToolUse", ["toolCall": .object([
+                "id": .string("p2"), "name": .string("view_file"), "args": .object([:]),
+            ])], at: 23),
+        ], into: canceled)
+        #expect(parallel.status == .needsInput && parallel.needsInputMessage == "Allow network access")
+
+        // Late spooled PreInvocation from Turn 1 must not corrupt a newer active turn.
+        let afterLate = fold([
+            ag("PreInvocation", ["invocationNum": .number(1), "lastUserInput": .string("Fix the test")], at: 4),
+        ], into: parallel)
+        #expect(afterLate.turns.count == parallel.turns.count && afterLate.turns.last?.prompt == "Check files")
+
+        // Workspace-less conversation must not adopt `~/.gemini/config` as its cwd.
+        let noWs = HookEnvelope(agent: .antigravity, event: "PreInvocation", receivedAt: t0,
+                                cwd: "/Users/me/.gemini/config",
+                                payload: .object(["conversationId": .string("c-nows"), "workspacePaths": .array([]),
+                                                  "lastUserInput": .string("hi")]))
+        #expect(Normalizer.normalize(noWs).first?.cwd == nil)
+
+        // Nested invoke_subagent summary & read_url_content classification.
+        let subInput: JSONValue = .object(["Subagents": .array([.object(["Role": .string("Code Reviewer"), "Prompt": .string("Review")])])])
+        #expect(ToolSummary.summarize(tool: "invoke_subagent", input: subInput) == "Code Reviewer")
+        #expect(ToolKind.of("read_url_content", summary: "https://example.com") == .web)
+    }
+
+    @Test func antigravityTranscriptTally() {
+        let lines = [
+            #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello"}"#,
+            #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","input_tokens":20257,"cache_read_tokens":0,"output_tokens":1051,"tool_calls":[{"name":"read_file","args":{}}]}"#,
+            #"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"mentions \"PLANNER_RESPONSE\" and \"USER_INPUT\" inside tool output"}"#,
+            #"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","input_tokens":2479,"cache_read_tokens":462075,"output_tokens":300,"content":"All done."}"#,
+        ].joined(separator: "\n") + "\n"
+        var tally = TranscriptTally(format: .antigravity)
+        tally.consume(Data(lines.utf8))
+        #expect(tally.usage.input == 22736)       // 20257 + 2479 (uncached input, disjoint from cache_read)
+        #expect(tally.usage.cacheRead == 462075)
+        #expect(tally.usage.output == 1351)
+        #expect(tally.usage.context == 464554)    // 2479 + 462075
+        #expect(tally.usage.toolCalls == 1 && tally.usage.tools["read_file"] == 1)
+        #expect(tally.lastReply == "All done.")
+
+        // Next user message clears lastReply until the new response arrives.
+        tally.consume(Data(#"{"step_index":4,"type":"USER_INPUT","content":"next"}"#.utf8) + Data("\n".utf8))
+        #expect(tally.lastReply == nil)
+    }
+
+    @Test func yaakCLIAntigravityHookOutputsRequiredJSON() throws {
+        let fm = FileManager.default
+        let candidates = [
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/out/Products/Debug/yaak"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/debug/yaak"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/arm64-apple-macosx/debug/yaak"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/x86_64-apple-macosx/debug/yaak"),
+        ]
+        guard let yaak = candidates.first(where: { fm.isExecutableFile(atPath: $0.path) }) else { return }
+
+        let dir = URL(fileURLWithPath: "/tmp/yaak-ag-\(UUID().uuidString.prefix(8))")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let paths = Paths(environment: ["YAAK_HOME": dir.path])
+
+        let cases: [(event: String, expectDecision: String?)] = [
+            ("SessionStart", nil),
+            ("PreInvocation", nil),
+            ("PreToolUse", "allow"),
+            ("PostToolUse", nil),
+            ("Stop", "allow"),
+        ]
+        for (event, expectDecision) in cases {
+            let p = Process()
+            p.executableURL = yaak
+            p.arguments = ["hook", "antigravity", event]
+            p.environment = ["HOME": dir.path, "YAAK_HOME": dir.path]
+            let inPipe = Pipe(), outPipe = Pipe()
+            p.standardInput = inPipe
+            p.standardOutput = outPipe
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            let stdin = #"{"conversationId":"c-e2e","hookEventName":"\#(event)","lastUserInput":"test"}"#
+            inPipe.fileHandleForWriting.write(Data(stdin.utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            p.waitUntilExit()
+            #expect(p.terminationStatus == 0, "event=\(event)")
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let parsed = try JSONSerialization.jsonObject(with: outData) as? [String: Any]
+            #expect(parsed != nil, "event=\(event) stdout must be valid JSON")
+            #expect(parsed?["decision"] as? String == expectDecision, "event=\(event)")
+        }
+        var spooled: [WireRequest] = []
+        Wire.drainSpool(paths: paths) { spooled.append($0) }
+        #expect(spooled.count == cases.count)
+        #expect(spooled.allSatisfy { $0.envelope.agent == .antigravity && $0.envelope.payload["conversationId"]?.string == "c-e2e" })
+
+        // Nested `agy` invoked from an Antigravity tool shell overwrites ANTIGRAVITY_CONVERSATION_ID
+        // with its own conversation ID while keeping ANTIGRAVITY_SOURCE_METADATA pointing at the caller.
+        let nested = Process()
+        nested.executableURL = yaak
+        nested.arguments = ["hook", "antigravity", "SessionStart"]
+        nested.environment = [
+            "HOME": dir.path,
+            "YAAK_HOME": dir.path,
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "c-child",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversationId":"c-outer","stepIndex":12}}"#,
+        ]
+        let nIn = Pipe(), nOut = Pipe()
+        nested.standardInput = nIn
+        nested.standardOutput = nOut
+        nested.standardError = FileHandle.nullDevice
+        try nested.run()
+        nIn.fileHandleForWriting.write(Data(#"{"conversationId":"c-child","hookEventName":"SessionStart"}"#.utf8))
+        nIn.fileHandleForWriting.closeFile()
+        nested.waitUntilExit()
+        #expect(nested.terminationStatus == 0)
+        var nestedSpooled: [WireRequest] = []
+        Wire.drainSpool(paths: paths) { nestedSpooled.append($0) }
+        #expect(nestedSpooled.count == 1)
+        #expect(nestedSpooled.first?.envelope.callerSessionId == "antigravity:c-outer")
+    }
 }
 
 @Suite struct Search {
@@ -1886,8 +2116,165 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
     /// Cursor's hooks run in the editor, which also hosts the terminal the user typed `claude` in.
     @Test func editorHostingTheTerminalIsNotACaller() {
         let cursor = session(.cursor, "u", pid: 100)
+        let agy = session(.antigravity, "ag", pid: 100)
         let claude = session(.claudeCode, "c", pid: 300)
         #expect(CallerLink.caller(of: claude, ancestors: [200, 100], among: [cursor, claude]) == nil)
+        #expect(CallerLink.caller(of: claude, ancestors: [200, 100], among: [agy, claude]) == nil)
+    }
+
+    @Test func envCallerExtractsAntigravityConversationId() {
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "fd280ca6-5060-45c2-8ed2-723b7f5a31e4"
+        ]) == "antigravity:fd280ca6-5060-45c2-8ed2-723b7f5a31e4")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "  conv-1 \n"
+        ]) == "antigravity:conv-1")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-1"
+        ]) == nil)
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "0",
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-1"
+        ]) == nil)
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "   "
+        ]) == nil)
+    }
+
+    /// When Antigravity invokes `agy` CLI via `run_command`, the child `agy` overwrites
+    /// `ANTIGRAVITY_CONVERSATION_ID` with its own conversation ID when running its hooks, while
+    /// keeping `ANTIGRAVITY_AGENT=1` and `ANTIGRAVITY_SOURCE_METADATA` intact from the caller's tool shell.
+    @Test func envCallerPrefersAntigravitySourceMetadataWhenConversationIdIsOverwritten() {
+        let nestedAgyEnv = [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversationId":"outer-conv-id","stepIndex":77,"toolCall":{"id":"call_1","name":"run_command"}}}"#,
+        ]
+        #expect(CallerLink.envCaller(environment: nestedAgyEnv) == "antigravity:outer-conv-id")
+
+        // Snake-case / top-level SourceMetadata shapes also extract the calling conversation ID.
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversation_id":"outer-snake"}}"#,
+        ]) == "antigravity:outer-snake")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"conversationId":"outer-top"}"#,
+        ]) == "antigravity:outer-top")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"rootConversationId":"outer-root"}"#,
+        ]) == "antigravity:outer-root")
+
+        // Malformed or empty source metadata falls back cleanly to ANTIGRAVITY_CONVERSATION_ID.
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "fallback-conv",
+            "ANTIGRAVITY_SOURCE_METADATA": "not-json",
+        ]) == "antigravity:fallback-conv")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "fallback-conv",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversationId":"  "}}"#,
+        ]) == "antigravity:fallback-conv")
+
+        // Without ANTIGRAVITY_AGENT=1 (e.g. a user terminal), source metadata alone never links.
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversationId":"outer-conv-id"}}"#,
+        ]) == nil)
+
+        // End-to-end: nested `agy -p` folds under the outer Antigravity card and exits cleanly on SIGINT.
+        let outer = session(.antigravity, "outer-conv-id", pid: 100)
+        var child = session(.antigravity, "child-conv-id", pid: 350)
+        let callerKey = CallerLink.envCaller(environment: nestedAgyEnv)
+        child.parentId = CallerLink.caller(of: child, ancestors: [200, 100],
+                                           callerSessionId: callerKey,
+                                           among: [outer, child])
+        if callerKey != nil && callerKey != child.id { child.calledByAgent = true }
+        #expect(child.parentId == outer.id)
+        #expect(child.calledByAgent == true)
+        let afterExit = StuckDetector.evaluate(child, now: t0.addingTimeInterval(15), config: StuckConfig(),
+                                               isAlive: { _ in false })
+        #expect(afterExit?.status == .idle)
+        #expect(afterExit?.stuckReason == nil)
+    }
+
+    @Test func envCalledByAgentMarksForeignToolShellsWithoutSelfTrigger() {
+        #expect(CallerLink.envCalledByAgent(agent: .codex, environment: ["CLAUDECODE": "1"]))
+        #expect(!CallerLink.envCalledByAgent(agent: .claudeCode, environment: ["CLAUDECODE": "1"]))
+        #expect(CallerLink.envCalledByAgent(agent: .claudeCode, environment: ["ANTIGRAVITY_AGENT": "1"]))
+        #expect(CallerLink.envCalledByAgent(agent: .custom, environment: ["ANTIGRAVITY_AGENT": "1"]))
+        #expect(!CallerLink.envCalledByAgent(agent: .antigravity, environment: ["ANTIGRAVITY_AGENT": "1"]))
+        #expect(!CallerLink.envCalledByAgent(agent: .claudeCode, environment: [:]))
+    }
+
+    /// Antigravity invoking `claude -p` via `run_command` sets ANTIGRAVITY_AGENT=1 +
+    /// ANTIGRAVITY_CONVERSATION_ID, folding it under the Antigravity card even though `.antigravity`
+    /// is in `hosts` (so interactive terminals stay independent).
+    @Test func antigravityEnvCallerFoldsToolInvokedAgentAndAvoidsSelfParenting() {
+        let agy = session(.antigravity, "ag-main", pid: 100)
+        let claude = session(.claudeCode, "c1", pid: 300)
+        let agyChild = session(.antigravity, "ag-cli", pid: 350)
+
+        #expect(CallerLink.caller(of: claude, ancestors: [200, 100],
+                                  callerSessionId: "antigravity:ag-main",
+                                  among: [agy, claude]) == "antigravity:ag-main")
+        // Even when the parent Antigravity session hasn't reported hooks, the explicit caller still links.
+        #expect(CallerLink.caller(of: claude, ancestors: [],
+                                  callerSessionId: "antigravity:ag-main",
+                                  among: [claude]) == "antigravity:ag-main")
+        // Self-reference never links; another Antigravity session (e.g. `agy` CLI) does.
+        #expect(CallerLink.caller(of: agy, ancestors: [],
+                                  callerSessionId: "antigravity:ag-main",
+                                  among: [agy]) == nil)
+        #expect(CallerLink.caller(of: agyChild, ancestors: [200, 100],
+                                  callerSessionId: "antigravity:ag-main",
+                                  among: [agy, agyChild]) == "antigravity:ag-main")
+    }
+
+    /// A CLI agent invoked by an Antigravity subagent or workflow worker folds directly under the
+    /// root Antigravity card, while one invoked by a `/btw` side question folds under the side question.
+    @Test func envCallerWalksToRootFoldingParentAndHandlesChainsAndCycles() {
+        let root = session(.antigravity, "ag-root", pid: 100)
+        let sub = session(.antigravity, "ag-sub", pid: 100, parent: root.id)
+        let btw = session(.antigravity, "ag-btw", pid: 100, parent: nil)
+        let claude = session(.claudeCode, "c1", pid: 200, parent: root.id)
+        let codex = session(.codex, "x1", pid: 300)
+
+        // Subagent already linked in `sessions`.
+        #expect(CallerLink.caller(of: codex, ancestors: [250, 100],
+                                  callerSessionId: sub.id,
+                                  among: [root, sub, codex]) == root.id)
+        // Subagent not yet in `sessions`, resolved via DB callback.
+        #expect(CallerLink.caller(of: codex, ancestors: [],
+                                  callerSessionId: "antigravity:ag-worker",
+                                  among: [root, codex],
+                                  resolveParent: { $0 == "antigravity:ag-worker" ? root.id : nil }) == root.id)
+        // `/btw` side question stays top-level (`parentId == nil`), so its child folds under it.
+        #expect(CallerLink.caller(of: codex, ancestors: [],
+                                  callerSessionId: btw.id,
+                                  among: [root, btw, codex]) == btw.id)
+        // Chain: Antigravity -> claude -p (already folded under root) -> codex exec.
+        #expect(CallerLink.caller(of: codex, ancestors: [200, 100],
+                                  callerSessionId: root.id,
+                                  among: [root, claude, codex]) == root.id)
+        // Reverse chain: top-level Claude -> agy CLI (folded under Claude) -> codex exec (even reparented).
+        let claudeTop = session(.claudeCode, "c-top", pid: 50)
+        let agyFromClaude = session(.antigravity, "ag-sub-cli", pid: 120, parent: claudeTop.id)
+        #expect(CallerLink.caller(of: codex, ancestors: [],
+                                  callerSessionId: agyFromClaude.id,
+                                  among: [claudeTop, agyFromClaude, codex]) == claudeTop.id)
+        // Cycle guard never loops or returns self.
+        #expect(CallerLink.rootCaller(from: "antigravity:a", excluding: codex.id, among: [],
+                                      resolveParent: { $0 == "antigravity:a" ? "antigravity:b" : "antigravity:a" })
+                == "antigravity:b")
     }
 
     @Test func nearestLiveTopLevelCallerWins() {
@@ -1953,13 +2340,19 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(TerminalContext(environment: ["TERM_PROGRAM": "Tabby"]).isTabby)
     }
 
-    /// Spooled envelopes from before the field decode unchanged.
+    /// Spooled envelopes from before the field decode unchanged, and `callerSessionId` round-trips.
     @Test func envelopeWithoutAncestorsDecodes() throws {
         let old = HookEnvelope(agent: .codex, event: "Stop", payload: .object([:]))
         var json = try #require(JSONValue.parse(Wire.encode(old)))
-        if case .object(var o) = json { o["ancestorPids"] = nil; json = .object(o) }
+        if case .object(var o) = json { o["ancestorPids"] = nil; o["callerSessionId"] = nil; json = .object(o) }
         let back = Wire.decode(HookEnvelope.self, try JSONEncoder().encode(json))
-        #expect(back?.ancestorPids == nil && back?.agent == .codex)
+        #expect(back?.ancestorPids == nil && back?.callerSessionId == nil && back?.agent == .codex)
+
+        let tagged = HookEnvelope(agent: .claudeCode, event: "SessionStart", payload: .object([:]),
+                                  calledByAgent: true, callerSessionId: "antigravity:conv-42")
+        let decoded = Wire.decode(HookEnvelope.self, Wire.encode(tagged))
+        #expect(decoded?.calledByAgent == true)
+        #expect(decoded?.callerSessionId == "antigravity:conv-42")
     }
 }
 
@@ -2079,5 +2472,888 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         let s = SessionReducer.apply(AgentEvent(agent: .claudeCode, sessionId: "s1", at: t0.addingTimeInterval(9),
                                                 kind: .interruptSeen(at: t0.addingTimeInterval(5.3))), to: asked)
         #expect(s.status == .running && s.turns[1].endedAt == nil && s.turns[1].interrupted == nil)
+    }
+}
+
+@Suite struct AntigravityJumpTests {
+    @Test func conversationLinkURLMatching() {
+        let id = "7cbd051c-98ad-4df3-9a27-e54d3c835784"
+        #expect(SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)", conversationId: id))
+        #expect(SessionState.matchesAntigravityURL("https://127.0.0.1:54321/c/\(id)?focused=1", conversationId: id))
+        #expect(SessionState.matchesAntigravityURL("/c/\(id)", conversationId: id))
+        #expect(SessionState.matchesAntigravityURL("http://127.0.0.1:54321/#/c/\(id)", conversationId: id))
+        #expect(SessionState.matchesAntigravityURL("http://127.0.0.1:54321/app/c/\(id)", conversationId: id))
+        #expect(SessionState.antigravityConversationId(fromURL: "http://127.0.0.1:54321/c/\(id)") == id)
+        #expect(SessionState.antigravityConversationId(fromURL: "https://example.com/docs") == nil)
+        #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)/extra", conversationId: id))
+        #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/other-id", conversationId: id))
+        #expect(!SessionState.matchesAntigravityURL("conversation://\(id)", conversationId: id))
+        #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)", conversationId: ""))
+        #expect(!SessionState.matchesAntigravityURL("http://127.0.0.1:54321/c/\(id)", conversationId: "a/b"))
+    }
+
+    @Test func antigravityIndexTitlesAndParentLinks() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-idx-\(UUID().uuidString)")
+        let agDir = dir.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let setup = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO conversation_summaries VALUES ('root-1', 'Apple Golf Card Polish', '', 'CASCADE_RUN_STATUS_IDLE', 1, 0);
+            INSERT INTO conversation_summaries VALUES ('done-1', 'Finished Task', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+            INSERT INTO conversation_summaries VALUES ('killed-1', 'Killed Task', '', 'CASCADE_RUN_STATUS_IDLE', 1, 1);
+            INSERT INTO conversation_summaries VALUES ('sub-1', '', 'root-1', 'CASCADE_RUN_STATUS_RUNNING', 1, 0);
+            INSERT INTO conversation_summaries VALUES ('sub-2', '', 'sub-1', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+            INSERT INTO conversation_summaries VALUES ('cyc-a', 'A', 'cyc-b', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+            INSERT INTO conversation_summaries VALUES ('cyc-b', 'B', 'cyc-a', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+            """
+        #expect(sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+        var rootSession = SessionState(agent: .antigravity, sessionId: "root-1", at: Date())
+        rootSession.transcriptPath = agDir.appendingPathComponent("brain/root-1/.system_generated/logs/transcript.jsonl").path
+        var subSession = SessionState(agent: .antigravity, sessionId: "sub-2", at: Date())
+        subSession.transcriptPath = agDir.appendingPathComponent("brain/sub-2/.system_generated/logs/transcript.jsonl").path
+
+        #expect(AntigravityIndex.dbURL(for: rootSession, home: dir) == dbURL)
+        #expect(index.title(for: rootSession, home: dir) == "Apple Golf Card Polish")
+        #expect(index.summary(for: rootSession, home: dir)?.isBackgroundWorking == true)
+        #expect(index.lookup(conversationId: "done-1", in: dbURL)?.isBackgroundWorking == false)
+        #expect(index.lookup(conversationId: "killed-1", in: dbURL)?.isBackgroundWorking == false)
+        #expect(index.rootParentId(for: rootSession, home: dir) == nil)
+        #expect(index.title(for: subSession, home: dir) == nil)
+        #expect(index.rootParentId(for: subSession, home: dir) == "root-1")
+        // Cycle safety: terminates cleanly.
+        #expect(index.rootParentId(of: "cyc-a", in: dbURL) != nil)
+
+        // Flavor routing for CLI and IDE transcripts.
+        var cliSession = SessionState(agent: .antigravity, sessionId: "c1", at: Date())
+        cliSession.transcriptPath = dir.appendingPathComponent(".gemini/antigravity-cli/brain/c1/transcript.jsonl").path
+        #expect(AntigravityIndex.dbURL(for: cliSession, home: dir).path.hasSuffix("/.gemini/antigravity-cli/conversation_summaries.db"))
+
+        // WAL update invalidates cache and surfaces renamed title + cleared not_fully_idle.
+        var db2: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db2) == SQLITE_OK)
+        usleep(10_000)
+        #expect(sqlite3_exec(db2, "UPDATE conversation_summaries SET title = 'Renamed Title', not_fully_idle = 0 WHERE conversation_id = 'root-1';", nil, nil, nil) == SQLITE_OK)
+        // Touch WAL mtime to guarantee distinct filesystem timestamp on coarse filesystems.
+        let future = Date().addingTimeInterval(2)
+        try? FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: dbURL.path + "-wal")
+        try? FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: dbURL.path)
+        #expect(index.title(for: rootSession, home: dir) == "Renamed Title")
+        #expect(index.summary(for: rootSession, home: dir)?.isBackgroundWorking == false)
+        sqlite3_close(db2)
+    }
+
+    @Test func antigravityBackgroundTaskHoldsStopUntilFullyIdle() {
+        let base = Date(timeIntervalSince1970: 2_000_000)
+        func ag(_ event: String, _ extra: [String: JSONValue] = [:], at offset: TimeInterval) -> HookEnvelope {
+            var obj: [String: JSONValue] = ["conversationId": .string("bg-1"), "cwd": .string("/tmp/LY-Analysis")]
+            obj.merge(extra) { $1 }
+            return HookEnvelope(agent: .antigravity, event: event, receivedAt: base.addingTimeInterval(offset),
+                                agentPid: 5094, payload: .object(obj))
+        }
+        var s = SessionState(agent: .antigravity, sessionId: "bg-1", at: base)
+        for env in [
+            ag("PreInvocation", ["lastUserInput": .string("Run CUDA ablation")], at: 1),
+            ag("PreToolUse", ["toolCall": .object(["id": .string("t1"), "name": .string("run_command"),
+                                                   "args": .object(["CommandLine": .string("ssh colab train.py")])])], at: 2),
+            ag("PostToolUse", ["toolCall": .object(["id": .string("t1"), "name": .string("run_command")])], at: 3),
+        ] {
+            for ev in Normalizer.normalize(env) { s = SessionReducer.apply(ev, to: s) }
+        }
+        // Background command is still running (`not_fully_idle = 1`): hold before applying Stop.
+        let beforeStop = s
+        s = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "bg-1", at: base.addingTimeInterval(4),
+                                            kind: .backgroundStart(id: AntigravityIndex.backgroundTaskId)), to: s)
+        for ev in Normalizer.normalize(ag("Stop", at: 4)) { s = SessionReducer.apply(ev, to: s) }
+        #expect(s.status == .running)
+        #expect(s.display == .running)
+        #expect(s.unreadSince == nil)
+        #expect(s.turns.last?.endedAt == base.addingTimeInterval(4))
+        #expect(Alerts.between(beforeStop, s) == nil)
+
+        // Quiet for 15 minutes while language_server (pid 5094) is still alive: not stuck.
+        let check = StuckDetector.evaluate(s, now: base.addingTimeInterval(904), config: StuckConfig(), isAlive: { $0 == 5094 })
+        #expect(check == nil)
+
+        // Once `not_fully_idle` clears to 0, backgroundEnd settles the held turn cleanly to review + done alert.
+        let settled = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "bg-1", at: base.addingTimeInterval(4),
+                                                      kind: .backgroundEnd(id: AntigravityIndex.backgroundTaskId)), to: s)
+        #expect(settled.status == .idle)
+        #expect(settled.display == .review)
+        #expect(settled.unreadSince == base.addingTimeInterval(4))
+        #expect(Alerts.between(s, settled) == .done(nil))
+    }
+
+    @Test func antigravityRawSummaryLinksWorkflowWorkersAndSubagentRoles() throws {
+        func pbVarint(_ v: UInt64) -> Data {
+            var x = v
+            var out = Data()
+            repeat {
+                var byte = UInt8(x & 0x7F)
+                x >>= 7
+                if x != 0 { byte |= 0x80 }
+                out.append(byte)
+            } while x != 0
+            return out
+        }
+        func pbBytes(_ field: UInt64, _ payload: Data) -> Data {
+            pbVarint((field << 3) | 2) + pbVarint(UInt64(payload.count)) + payload
+        }
+        func pbString(_ field: UInt64, _ s: String) -> Data { pbBytes(field, Data(s.utf8)) }
+        func pbInt(_ field: UInt64, _ v: UInt64) -> Data { pbVarint((field << 3) | 0) + pbVarint(v) }
+
+        // Top-level conversation whose trajectory_metadata.root_conversation_id equals its own id.
+        let rootRaw = pbString(1, "Golf Club Usability And Training Analysis")
+            + pbBytes(17, pbString(6, "root-wf"))
+
+        // run_workflow worker: SQLite parent_conversation_id is empty, while raw_summary carries
+        // trajectory_metadata.root_conversation_id (f6) and source_metadata.tool (f12.f1).
+        let toolSource = pbString(1, "root-wf") + pbInt(2, 361) + pbString(4, "B3 Roboflow BoxPrompt Prep")
+        let sourceMeta = pbBytes(1, toolSource) + pbInt(3, 1)
+        let workerRaw = pbString(1, "Task ID: B3 — Build Box-Prompted SAM3 script")
+            + pbBytes(17, pbString(6, "root-wf") + pbBytes(12, sourceMeta))
+
+        // invoke_subagent child: SQLite parent_conversation_id set, role in subagent_spec (f17.f8.f2).
+        let subSpec = pbString(1, "self") + pbString(2, "iOS Club Runtime Engineer")
+        let subRaw = pbBytes(17, pbString(5, "root-wf") + pbString(6, "root-wf") + pbBytes(8, subSpec))
+
+        // Root-only child (no source_metadata, no SQLite parent_conversation_id, non-self root_conversation_id).
+        let rootOnlyRaw = pbBytes(17, pbString(6, "root-wf") + pbBytes(8, pbString(1, "research")))
+
+        // Malformed / truncated protobuf blob must fail safely without crashing.
+        let brokenRaw = Data([0x8A, 0x01, 0xFF, 0xFF, 0x01])
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-wf-\(UUID().uuidString)")
+        let agDir = dir.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let ddl = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );
+            """
+        #expect(sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK)
+
+        func insert(_ id: String, title: String, parent: String, raw: Data) {
+            var stmt: OpaquePointer?
+            let sql = "INSERT INTO conversation_summaries VALUES (?, ?, ?, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, ?);"
+            #expect(sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK)
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(stmt, 1, id, -1, transient)
+            sqlite3_bind_text(stmt, 2, title, -1, transient)
+            sqlite3_bind_text(stmt, 3, parent, -1, transient)
+            _ = raw.withUnsafeBytes { buf in
+                sqlite3_bind_blob(stmt, 4, buf.baseAddress, Int32(buf.count), transient)
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+            sqlite3_finalize(stmt)
+        }
+
+        insert("root-wf", title: "Golf Club Usability And Training Analysis", parent: "", raw: rootRaw)
+        insert("wf-b3", title: "", parent: "", raw: workerRaw)
+        insert("sub-ios", title: "", parent: "root-wf", raw: subRaw)
+        insert("sub-res", title: "", parent: "", raw: rootOnlyRaw)
+        insert("broken", title: "Still Readable", parent: "", raw: brokenRaw)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+        // Top-level conversation with self-referential root_conversation_id stays top-level.
+        #expect(index.rootParentId(of: "root-wf", in: dbURL) == nil)
+        #expect(index.lookup(conversationId: "root-wf", in: dbURL)?.title == "Golf Club Usability And Training Analysis")
+
+        // run_workflow worker folds under root-wf and picks up its concise tool title.
+        #expect(index.rootParentId(of: "wf-b3", in: dbURL) == "root-wf")
+        #expect(index.lookup(conversationId: "wf-b3", in: dbURL)?.title == "B3 Roboflow BoxPrompt Prep")
+
+        // invoke_subagent child keeps parent link and picks up its subagent_spec role.
+        #expect(index.rootParentId(of: "sub-ios", in: dbURL) == "root-wf")
+        #expect(index.lookup(conversationId: "sub-ios", in: dbURL)?.title == "iOS Club Runtime Engineer")
+
+        // Non-self root_conversation_id links even without source_metadata; non-"self" type becomes fallback title.
+        #expect(index.rootParentId(of: "sub-res", in: dbURL) == "root-wf")
+        #expect(index.lookup(conversationId: "sub-res", in: dbURL)?.title == "research")
+
+        // Truncated raw_summary does not crash or corrupt SQLite columns.
+        #expect(index.rootParentId(of: "broken", in: dbURL) == nil)
+        #expect(index.lookup(conversationId: "broken", in: dbURL)?.title == "Still Readable")
+    }
+
+    @Test func antigravitySideQuestionsResolveTitlesAndJumpTargets() throws {
+        func pbVarint(_ v: UInt64) -> Data {
+            var x = v
+            var out = Data()
+            repeat {
+                var byte = UInt8(x & 0x7F)
+                x >>= 7
+                if x != 0 { byte |= 0x80 }
+                out.append(byte)
+            } while x != 0
+            return out
+        }
+        func pbBytes(_ field: UInt64, _ payload: Data) -> Data {
+            pbVarint((field << 3) | 2) + pbVarint(UInt64(payload.count)) + payload
+        }
+        func pbString(_ field: UInt64, _ s: String) -> Data { pbBytes(field, Data(s.utf8)) }
+        func pbMapEntry(_ field: UInt64, key: String, value: String) -> Data {
+            pbBytes(field, pbString(1, key) + pbString(2, value))
+        }
+
+        // Parent conversation annotations (field 15):
+        // - f17: side_question_cascade_ids
+        // - f18: side_question_titles (map<string, string>)
+        let annotations = pbString(1, "有机CMF设计")
+            + pbString(17, "btw-titled")
+            + pbString(17, "btw-untitled")
+            + pbString(17, "btw-ann-only")
+            + pbString(17, "btw-promoted")
+            + pbMapEntry(18, key: "btw-titled", value: "B5 Color Expansion And Posters")
+            + pbMapEntry(18, key: "btw-ann-only", value: "Annotation Only Side Question")
+            + pbMapEntry(18, key: "btw-promoted", value: "Old Side Question Title")
+        let hostRaw = pbString(1, "有机CMF设计") + pbBytes(15, annotations) + pbBytes(17, pbString(6, "host-1"))
+        let subSpec = pbString(1, "image-generator") + pbString(2, "B5 Colorway 01 Oatmeal Sand")
+        let subOfBtwRaw = pbBytes(17, pbString(5, "btw-titled") + pbString(6, "btw-titled") + pbBytes(8, subSpec))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-btw-\(UUID().uuidString)")
+        let agDir = dir.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let ddl = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+            INSERT INTO conversation_parents VALUES ('btw-titled', 'host-1');
+            INSERT INTO conversation_parents VALUES ('btw-untitled', 'host-1');
+            INSERT INTO conversation_parents VALUES ('cyc-sq-a', 'cyc-sq-b');
+            INSERT INTO conversation_parents VALUES ('cyc-sq-b', 'cyc-sq-a');
+            """
+        #expect(sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK)
+
+        func insert(_ id: String, title: String, parent: String, raw: Data) {
+            var stmt: OpaquePointer?
+            let sql = "INSERT INTO conversation_summaries VALUES (?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?);"
+            #expect(sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK)
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(stmt, 1, id, -1, transient)
+            sqlite3_bind_text(stmt, 2, title, -1, transient)
+            sqlite3_bind_text(stmt, 3, parent, -1, transient)
+            _ = raw.withUnsafeBytes { buf in
+                sqlite3_bind_blob(stmt, 4, buf.baseAddress, Int32(buf.count), transient)
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+            sqlite3_finalize(stmt)
+        }
+
+        insert("host-1", title: "有机CMF设计", parent: "", raw: hostRaw)
+        insert("sub-of-btw", title: "", parent: "btw-titled", raw: subOfBtwRaw)
+        // Promoted `/btw`: has its own top-level conversation_summaries row and no conversation_parents entry.
+        insert("btw-promoted", title: "Promoted Standalone Title", parent: "", raw: Data())
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+
+        // Titled `/btw`: stays standalone (`rootParentId == nil`), gets real title, jumps to host + tab.
+        #expect(index.rootParentId(of: "btw-titled", in: dbURL) == nil)
+        let btwSummary = index.lookup(conversationId: "btw-titled", in: dbURL)
+        #expect(btwSummary?.isSideQuestion == true)
+        #expect(btwSummary?.sideQuestionParentId == "host-1")
+        #expect(btwSummary?.title == "B5 Color Expansion And Posters")
+        #expect(index.jumpTarget(of: "btw-titled", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: "B5 Color Expansion And Posters"
+        ))
+
+        // Untitled `/btw` (brand new before title generation): still jumps to its host conversation.
+        #expect(index.rootParentId(of: "btw-untitled", in: dbURL) == nil)
+        #expect(index.lookup(conversationId: "btw-untitled", in: dbURL)?.title == nil)
+        #expect(index.jumpTarget(of: "btw-untitled", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: nil
+        ))
+
+        // Annotation-only `/btw` (not in `conversation_parents` yet): still resolves title and host.
+        #expect(index.rootParentId(of: "btw-ann-only", in: dbURL) == nil)
+        #expect(index.jumpTarget(of: "btw-ann-only", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: "Annotation Only Side Question"
+        ))
+
+        // Subagent spawned by a `/btw` conversation folds under the `/btw` card, while jumping resolves
+        // all the way to the host sidebar conversation and the `/btw` tab.
+        #expect(index.rootParentId(of: "sub-of-btw", in: dbURL) == "btw-titled")
+        #expect(index.lookup(conversationId: "sub-of-btw", in: dbURL)?.title == "B5 Colorway 01 Oatmeal Sand")
+        #expect(index.jumpTarget(of: "sub-of-btw", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: "B5 Color Expansion And Posters"
+        ))
+
+        // Promoted `/btw` is now a normal top-level conversation and jumps directly to itself.
+        #expect(index.lookup(conversationId: "btw-promoted", in: dbURL)?.isSideQuestion == false)
+        #expect(index.jumpTarget(of: "btw-promoted", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "btw-promoted",
+            conversationTitle: "Promoted Standalone Title",
+            sideQuestionTitle: nil
+        ))
+
+        // Host itself jumps directly without touching side-question tabs.
+        #expect(index.jumpTarget(of: "host-1", in: dbURL) == AntigravityJumpTarget(
+            conversationId: "host-1",
+            conversationTitle: "有机CMF设计",
+            sideQuestionTitle: nil
+        ))
+
+        // Cycle safety on `conversation_parents`.
+        let cyc = index.jumpTarget(of: "cyc-sq-a", in: dbURL)
+        #expect(cyc.conversationId == "cyc-sq-b" || cyc.conversationId == "cyc-sq-a")
+    }
+
+    @Test func antigravityRootParentLookupByRawConversationIdChecksFlavorDBs() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-flavors-\(UUID().uuidString)")
+        let cliDir = tmp.appendingPathComponent(".gemini/antigravity-cli")
+        try FileManager.default.createDirectory(at: cliDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let dbURL = cliDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let sql = """
+            CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, parent_conversation_id TEXT);
+            INSERT INTO conversation_summaries VALUES ('cli-root', 'Root', '');
+            INSERT INTO conversation_summaries VALUES ('cli-sub', '', 'cli-root');
+            """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+        #expect(index.rootParentId(ofConversationId: "cli-sub", home: tmp) == "cli-root")
+        #expect(index.rootParentId(ofConversationId: "cli-root", home: tmp) == nil)
+        #expect(index.rootParentId(ofConversationId: "unknown", home: tmp) == nil)
+    }
+
+    @Test func antigravityIndexParsesLastModifiedTimestamps() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-time-\(UUID().uuidString)")
+        let agDir = tmp.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let sql = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                raw_summary BLOB,
+                last_modified_time TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO conversation_summaries VALUES ('killed-sub', '', 'parent-1', 'CASCADE_RUN_STATUS_IDLE', 0, 1, NULL, '2026-11-29 07:07:55.552543+00:00');
+            INSERT INTO conversation_summaries VALUES ('short-frac', 'Short', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-29 06:58:28.2621+00:00');
+            INSERT INTO conversation_summaries VALUES ('plain-ts', 'Plain', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, NULL, '2026-11-29 07:07:55+00:00');
+            INSERT INTO conversation_summaries VALUES ('zero-ts', 'Zero', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '0001-01-01 00:00:00+00:00');
+            """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+        let killed = index.lookup(conversationId: "killed-sub", in: dbURL)
+        #expect(killed?.killed == true)
+        #expect(killed?.isFullyIdle == false)
+        #expect(killed?.isBackgroundWorking == false)
+        #expect(killed?.lastModifiedAt != nil)
+        #expect(abs((killed?.lastModifiedAt?.timeIntervalSince1970 ?? 0) - 1_795_936_075.552) < 0.01)
+
+        let shortFrac = index.lookup(conversationId: "short-frac", in: dbURL)
+        #expect(shortFrac?.isFullyIdle == true)
+        #expect(abs((shortFrac?.lastModifiedAt?.timeIntervalSince1970 ?? 0) - 1_795_935_508.262) < 0.01)
+
+        let plain = index.lookup(conversationId: "plain-ts", in: dbURL)
+        #expect(plain?.isFullyIdle == false)
+        #expect(plain?.isBackgroundWorking == true)
+        #expect(abs((plain?.lastModifiedAt?.timeIntervalSince1970 ?? 0) - 1_795_936_075.0) < 0.01)
+
+        // Go zero time (`0001-01-01 00:00:00+00:00`) is ignored as nil.
+        let zero = index.lookup(conversationId: "zero-ts", in: dbURL)
+        #expect(zero?.isFullyIdle == true)
+        #expect(zero?.lastModifiedAt == nil)
+    }
+
+    @Test func antigravityReconcileEndsKilledSubagentsAndWorkers() {
+        let base = Date(timeIntervalSince1970: 1_795_935_600)
+        let killedAt = base.addingTimeInterval(253)
+        let now = base.addingTimeInterval(6000)
+
+        // 1. Stuck subagent killed via `manage_subagents(kill)` (shared live language_server PID).
+        var sub = SessionState(agent: .antigravity, sessionId: "sub-killed", at: base)
+        sub.parentId = "antigravity:parent-1"
+        sub.agentPid = 5094
+        sub = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-killed", at: base,
+                                              kind: .toolStart(id: "t1", name: "run_command", input: .object(["CommandLine": .string("ifconfig")])),
+                                              agentPid: 5094), to: sub)
+        sub = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-killed", at: base.addingTimeInterval(1),
+                                              kind: .toolEnd(id: "t1", name: "run_command", output: "ok", isError: false),
+                                              agentPid: 5094), to: sub)
+        sub = StuckDetector.evaluate(sub, now: base.addingTimeInterval(400), config: StuckConfig(), isAlive: { $0 == 5094 })!
+        #expect(sub.status == .stuck)
+
+        let killedSummary = AntigravitySummary(
+            title: "DJOneHub Reliability Auditor",
+            parentId: "parent-1",
+            status: "CASCADE_RUN_STATUS_IDLE",
+            notFullyIdle: false,
+            killed: true,
+            lastModifiedAt: killedAt
+        )
+        let ended = AntigravityIndex.reconcile(sub, summary: killedSummary, now: now, isAlive: { $0 == 5094 })
+        #expect(ended?.status == .ended)
+        #expect(ended?.stuckReason == nil)
+        #expect(ended?.lastEventAt == killedAt)
+        #expect(Alerts.between(sub, ended!) == nil)
+        // Idempotent once ended.
+        #expect(AntigravityIndex.reconcile(ended!, summary: killedSummary, now: now, isAlive: { $0 == 5094 }) == nil)
+
+        // 2. Running subagent killed mid-tool + held on background task -> ends tool and goes `.ended` (no `.done` alert).
+        var midTool = SessionState(agent: .antigravity, sessionId: "sub-tool", at: base)
+        midTool.parentId = "antigravity:parent-1"
+        midTool.backgroundTasks = [AntigravityIndex.backgroundTaskId]
+        midTool = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-tool", at: base,
+                                                  kind: .toolStart(id: "t2", name: "run_command", input: .null),
+                                                  agentPid: 5094), to: midTool)
+        let midEnded = AntigravityIndex.reconcile(midTool, summary: killedSummary, now: killedAt, isAlive: { $0 == 5094 })
+        #expect(midEnded?.status == .ended)
+        #expect(midEnded?.runningTools.isEmpty == true)
+        #expect(midEnded?.tools.last?.endedAt == killedAt)
+        #expect(midEnded?.backgroundTasks == nil)
+        #expect(Alerts.between(midTool, midEnded!) == nil)
+
+        // 3. Needs-input subagent killed -> clears attention and goes `.ended`.
+        var asking = SessionState(agent: .antigravity, sessionId: "sub-ask", at: base)
+        asking.parentId = "antigravity:parent-1"
+        asking = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-ask", at: base,
+                                                 kind: .needsInput("Approve?"), agentPid: 5094), to: asking)
+        let askEnded = AntigravityIndex.reconcile(asking, summary: killedSummary, now: killedAt, isAlive: { $0 == 5094 })
+        #expect(askEnded?.status == .ended)
+        #expect(askEnded?.needsInputMessage == nil)
+
+        // 4. Idle subagent killed during linger -> immediately `.ended` so it drops from parent card.
+        var idleSub = SessionState(agent: .antigravity, sessionId: "sub-idle", at: base)
+        idleSub.parentId = "antigravity:parent-1"
+        idleSub = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-idle", at: base,
+                                                  kind: .invocationStart(prompt: nil)), to: idleSub)
+        idleSub = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-idle", at: base.addingTimeInterval(5),
+                                                  kind: .turnEnd(lastMessage: nil)), to: idleSub)
+        #expect(idleSub.status == .idle)
+        let idleSubEnded = AntigravityIndex.reconcile(idleSub, summary: killedSummary, now: killedAt, isAlive: { $0 == 5094 })
+        #expect(idleSubEnded?.status == .ended)
+
+        // 5. Already-idle top-level session is left untouched so pending review state is never wiped.
+        var idleTop = SessionState(agent: .antigravity, sessionId: "top-idle", at: base)
+        idleTop = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "top-idle", at: base,
+                                                  kind: .invocationStart(prompt: "hi")), to: idleTop)
+        idleTop = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "top-idle", at: base.addingTimeInterval(5),
+                                                  kind: .turnEnd(lastMessage: nil)), to: idleTop)
+        #expect(AntigravityIndex.reconcile(idleTop, summary: killedSummary, now: killedAt, isAlive: { $0 == 5094 }) == nil)
+    }
+
+    @Test func antigravityReconcileSettlesMissedStopAndBackgroundHolds() {
+        let base = Date(timeIntervalSince1970: 1_795_936_000)
+
+        var s = SessionState(agent: .antigravity, sessionId: "ag-miss", at: base)
+        s = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base,
+                                            kind: .invocationStart(prompt: "Audit"), agentPid: 5094), to: s)
+        s = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base.addingTimeInterval(10),
+                                            kind: .toolStart(id: "t1", name: "read_file", input: .null), agentPid: 5094), to: s)
+        s = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base.addingTimeInterval(11),
+                                            kind: .toolEnd(id: "t1", name: "read_file", output: "ok", isError: false), agentPid: 5094), to: s)
+
+        // Stale DB row from before lastEventAt + 1 s (e.g. new turn before DB flushes RUNNING): must NOT settle.
+        let staleIdle = AntigravitySummary(status: "CASCADE_RUN_STATUS_IDLE", notFullyIdle: false, killed: false,
+                                           lastModifiedAt: base.addingTimeInterval(11.5))
+        #expect(AntigravityIndex.reconcile(s, summary: staleIdle, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+
+        // Fresh DB idle within grace window (< 15 s): waits so a real `Stop` / `USER_CANCELED` hook wins.
+        let freshIdle = AntigravitySummary(status: "CASCADE_RUN_STATUS_IDLE", notFullyIdle: false, killed: false,
+                                           lastModifiedAt: base.addingTimeInterval(20))
+        #expect(AntigravityIndex.reconcile(s, summary: freshIdle, now: base.addingTimeInterval(30), isAlive: { $0 == 5094 }) == nil)
+
+        // Still running or holding background work: must NOT settle.
+        let stillRunning = AntigravitySummary(status: "CASCADE_RUN_STATUS_RUNNING", notFullyIdle: true, killed: false,
+                                              lastModifiedAt: base.addingTimeInterval(20))
+        #expect(AntigravityIndex.reconcile(s, summary: stillRunning, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+        let bgWorking = AntigravitySummary(status: "CASCADE_RUN_STATUS_IDLE", notFullyIdle: true, killed: false,
+                                           lastModifiedAt: base.addingTimeInterval(20))
+        #expect(AntigravityIndex.reconcile(s, summary: bgWorking, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+
+        // Tool in flight (e.g. awaiting Antigravity UI approval): must NOT settle.
+        let withTool = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base.addingTimeInterval(12),
+                                                       kind: .toolStart(id: "t2", name: "run_command", input: .null), agentPid: 5094), to: s)
+        #expect(AntigravityIndex.reconcile(withTool, summary: freshIdle, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+
+        // Needs input (`ask_question` / `ask_permission`): must NOT settle.
+        let asking = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base.addingTimeInterval(12),
+                                                     kind: .needsInput("Pick one"), agentPid: 5094), to: s)
+        #expect(AntigravityIndex.reconcile(asking, summary: freshIdle, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+
+        // Past grace window with no running tools and `lastModifiedAt > lastEventAt + 1 s`: settles cleanly to `.idle`.
+        let settled = AntigravityIndex.reconcile(s, summary: freshIdle, now: base.addingTimeInterval(40), isAlive: { $0 == 5094 })
+        #expect(settled?.status == .idle)
+        #expect(settled?.turns.last?.endedAt == base.addingTimeInterval(20))
+        #expect(settled?.lastEventAt == base.addingTimeInterval(11))
+
+        // Idle session whose DB still reports `not_fully_idle = 1` with live process re-holds as running, then settles when cleared.
+        let reheld = AntigravityIndex.reconcile(settled!, summary: bgWorking, now: base.addingTimeInterval(45), isAlive: { $0 == 5094 })
+        #expect(reheld?.status == .running)
+        #expect(reheld?.backgroundTasks == [AntigravityIndex.backgroundTaskId])
+        let released = AntigravityIndex.reconcile(reheld!, summary: freshIdle, now: base.addingTimeInterval(50), isAlive: { $0 == 5094 })
+        #expect(released?.status == .idle)
+        #expect(released?.backgroundTasks == nil)
+    }
+
+    @Test func antigravityIndexResolvesProjectDisplayNamesAndOutsideOfProject() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-proj-\(UUID().uuidString)")
+        let agDir = dir.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let ddl = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                raw_summary BLOB,
+                last_modified_time TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE conversations_fts (
+                conversation_id TEXT,
+                chunk_index INTEGER,
+                project TEXT
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+            INSERT INTO conversation_summaries VALUES ('out-1', 'AGYCLI Plugin PR Review', '', 'CASCADE_RUN_STATUS_IDLE', 1, 0, NULL, '2026-11-29 04:43:50+00:00', 'outside-of-project', '');
+            INSERT INTO conversation_summaries VALUES ('out-ws', 'Standalone Folder Task', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-29 05:00:00+00:00', 'outside-of-project', '["file:///Users/artrix/GitHub/My%20Tool"]');
+            INSERT INTO conversation_summaries VALUES ('empty-pid', 'Empty Project Id Task', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-29 05:05:00+00:00', '', '');
+            INSERT INTO conversation_summaries VALUES ('proj-old', 'Older Thread', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-28 08:00:00+00:00', 'proj-sp', '');
+            INSERT INTO conversation_summaries VALUES ('proj-1', '有机CMF设计', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, NULL, '2026-11-29 08:00:00+00:00', 'proj-sp', '');
+            INSERT INTO conversation_summaries VALUES ('proj-new', 'Brand New Thread', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, NULL, '2026-11-29 08:05:00+00:00', 'proj-sp', '');
+            INSERT INTO conversation_summaries VALUES ('proj-unindexed', 'Unindexed Project Thread', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-29 08:06:00+00:00', 'proj-fresh', '');
+            INSERT INTO conversations_fts VALUES ('proj-old', -1, 'OldScentName');
+            INSERT INTO conversations_fts VALUES ('proj-1', -1, 'ScentPlanet');
+            INSERT INTO conversations_fts VALUES ('proj-1', 0, '');
+            INSERT INTO conversation_parents VALUES ('btw-in-proj', 'proj-1');
+            INSERT INTO conversation_parents VALUES ('btw-in-out', 'out-1');
+            """
+        #expect(sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+
+        // Outside-of-project without workspace reports nil projectName and hasUnknownProject == false.
+        let outTarget = index.jumpTarget(of: "out-1", in: dbURL)
+        #expect(outTarget == AntigravityJumpTarget(
+            conversationId: "out-1",
+            conversationTitle: "AGYCLI Plugin PR Review",
+            projectName: nil,
+            hasUnknownProject: false,
+            sideQuestionTitle: nil
+        ))
+
+        // Standalone conversation with a workspace folder resolves the decoded folder basename.
+        let wsTarget = index.jumpTarget(of: "out-ws", in: dbURL)
+        #expect(wsTarget.projectName == "My Tool")
+        #expect(wsTarget.hasUnknownProject == false)
+
+        // Empty project_id behaves like standalone without workspace.
+        let emptyTarget = index.jumpTarget(of: "empty-pid", in: dbURL)
+        #expect(emptyTarget.projectName == nil)
+        #expect(emptyTarget.hasUnknownProject == false)
+
+        // Renamed project picks the newest conversation's display name (`ScentPlanet`, not `OldScentName`),
+        // ignores body chunks (`chunk_index = 0`), and propagates to sibling conversations in the same project_id.
+        let projTarget = index.jumpTarget(of: "proj-1", in: dbURL)
+        #expect(projTarget.projectName == "ScentPlanet")
+        #expect(projTarget.hasUnknownProject == false)
+
+        let newSiblingTarget = index.jumpTarget(of: "proj-new", in: dbURL)
+        #expect(newSiblingTarget.projectName == "ScentPlanet")
+        #expect(newSiblingTarget.hasUnknownProject == false)
+
+        // Unindexed project has nil projectName and hasUnknownProject == true.
+        let freshTarget = index.jumpTarget(of: "proj-unindexed", in: dbURL)
+        #expect(freshTarget.projectName == nil)
+        #expect(freshTarget.hasUnknownProject == true)
+
+        // `/btw` side questions inherit their host conversation's project metadata.
+        #expect(index.jumpTarget(of: "btw-in-proj", in: dbURL).projectName == "ScentPlanet")
+        #expect(index.jumpTarget(of: "btw-in-out", in: dbURL).projectName == nil)
+        #expect(index.jumpTarget(of: "btw-in-out", in: dbURL).hasUnknownProject == false)
+
+        // `pickerContext` preserves exact known project, unindexed project flag, and standalone no-subtitle.
+        #expect(AntigravityPickerMatch.pickerContext(target: projTarget, sessionProject: "sp-embedded") == ("ScentPlanet", false))
+        #expect(AntigravityPickerMatch.pickerContext(target: outTarget, sessionProject: "ignored") == (nil, false))
+        #expect(AntigravityPickerMatch.pickerContext(target: freshTarget, sessionProject: nil) == (nil, true))
+        #expect(AntigravityPickerMatch.pickerContext(target: nil, sessionProject: "YaaKanban") == ("YaaKanban", false))
+    }
+
+    @Test func antigravityPickerMatchHandlesLeafAndStructuredRows() {
+        typealias Candidate = AntigravityPickerMatch.Candidate
+
+        // 1. Active leaf row for an outside-of-project conversation (real regression: `AGYCLI Plugin PR Review 4h`).
+        #expect(AntigravityPickerMatch.score(
+            rowText: "AGYCLI Plugin PR Review 4h",
+            childTexts: [],
+            title: "AGYCLI Plugin PR Review",
+            project: nil,
+            hasUnknownProject: false
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "评估 djonehub 4G 接入可靠性 now",
+            childTexts: [],
+            title: "评估 djonehub 4G 接入可靠性",
+            project: nil,
+            hasUnknownProject: false
+        ) == 4)
+
+        // Outside-of-project must reject longer titles that merely share a prefix.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "AGYCLI Plugin PR Review Followup 2h",
+            childTexts: [],
+            title: "AGYCLI Plugin PR Review",
+            project: nil,
+            hasUnknownProject: false
+        ) == nil)
+
+        // 2. Known-project leaf rows: match exact project, worktree, archived buttons, and reject prefix collisions.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "有机CMF设计 ScentPlanet 14m",
+            childTexts: [],
+            title: "有机CMF设计",
+            project: "ScentPlanet"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "有机CMF设计 ScentPlanet feat/x 14m",
+            childTexts: [],
+            title: "有机CMF设计",
+            project: "ScentPlanet"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Old Thread ScentPlanet Delete Unarchive 3d",
+            childTexts: [],
+            title: "Old Thread",
+            project: "ScentPlanet"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Old Thread Delete Unarchive 3d",
+            childTexts: [],
+            title: "Old Thread",
+            project: nil
+        ) == 4)
+        // Must NEVER false-positive on prefix-colliding longer titles even with allowFallback == true.
+        for wrong in ["DS-160 Form Review ScentPlanet 16h", "DS-160 Review ScentPlanet 16h", "DS-160 Form Review 16h"] {
+            #expect(AntigravityPickerMatch.bestIndex(
+                candidates: [Candidate(rowText: wrong)],
+                title: "DS-160",
+                project: "ScentPlanet",
+                hasUnknownProject: false,
+                allowFallback: true
+            ) == nil)
+        }
+
+        // 3. Highlight-split childTexts (Antigravity wraps matched tokens in fuzzy-match spans).
+        #expect(AntigravityPickerMatch.score(
+            rowText: "AGYCLI Plugin PR Review 4h",
+            childTexts: ["AGYCLI", "Plugin", "PR", "Review", "4h"],
+            title: "AGYCLI Plugin PR Review",
+            project: nil
+        ) == 4)
+        // Highlight-split longer title must still be rejected.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "DS-160 Form Review ScentPlanet 16h",
+            childTexts: ["DS-160", "Form Review", "ScentPlanet", "16h"],
+            title: "DS-160",
+            project: "ScentPlanet"
+        ) == nil)
+
+        // 4. FTS body snippet rows.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "有机CMF设计 ScentPlanet ...matched body snippet... 14m",
+            childTexts: [],
+            title: "有机CMF设计",
+            project: "ScentPlanet"
+        ) == 3)
+        let outsideSnippet = [Candidate(rowText: "AGYCLI Plugin PR Review ...matched body... 4h")]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: outsideSnippet, title: "AGYCLI Plugin PR Review", project: nil, allowFallback: false) == nil)
+        #expect(AntigravityPickerMatch.bestIndex(candidates: outsideSnippet, title: "AGYCLI Plugin PR Review", project: nil, allowFallback: true) == 0)
+
+        // 5. Multi-child structured rows: never match project badge as title; never accept known-wrong project.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "接入飞书 CLI LY-Analysis 2m",
+            childTexts: ["接入飞书 CLI", "LY-Analysis", "2m"],
+            title: "接入飞书 CLI",
+            project: "LY-Analysis"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Fix bug YaaKanban 2m",
+            childTexts: ["Fix bug", "YaaKanban", "2m"],
+            title: "YaaKanban",
+            project: "YaaKanban"
+        ) == nil)
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Weekly Review Alpha 1h",
+            childTexts: ["Weekly Review", "Alpha", "1h"],
+            title: "Weekly Review",
+            project: "Beta"
+        ) == nil)
+        // Outside-of-project must reject in-project duplicate even when timestamp is missing.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "Weekly Review Alpha",
+            childTexts: ["Weekly Review", "Alpha"],
+            title: "Weekly Review",
+            project: nil
+        ) == nil)
+
+        // Duplicate titles across different projects pick the exact matching project row.
+        let dupes = [
+            Candidate(rowText: "Weekly Review Alpha 1h", childTexts: ["Weekly Review", "Alpha", "1h"]),
+            Candidate(rowText: "Weekly Review Beta 3h", childTexts: ["Weekly Review", "Beta", "3h"]),
+        ]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: dupes, title: "Weekly Review", project: "Beta") == 1)
+
+        // Known-project target waits past 80ms before falling back to a no-project Score-3 duplicate.
+        let noProjDupe = [Candidate(rowText: "Weekly Review 1h")]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: noProjDupe, title: "Weekly Review", project: "Beta", allowFallback: false) == nil)
+        #expect(AntigravityPickerMatch.bestIndex(candidates: noProjDupe, title: "Weekly Review", project: "Beta", allowFallback: true) == 0)
+
+        // 6. Unindexed project fallback (including 3-word project display names) only fires when allowed and unique.
+        let singleUnknownProj = [
+            Candidate(rowText: "Brand New Thread Apple Golf Lab 14m", childTexts: []),
+        ]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: singleUnknownProj, title: "Brand New Thread", project: nil, hasUnknownProject: true, allowFallback: false) == nil)
+        #expect(AntigravityPickerMatch.bestIndex(candidates: singleUnknownProj, title: "Brand New Thread", project: nil, hasUnknownProject: true, allowFallback: true) == 0)
+
+        let ambiguousUnknownProj = [
+            Candidate(rowText: "DS-160 Alpha 1h", childTexts: []),
+            Candidate(rowText: "DS-160 Beta 2h", childTexts: []),
+        ]
+        #expect(AntigravityPickerMatch.bestIndex(candidates: ambiguousUnknownProj, title: "DS-160", project: nil, hasUnknownProject: true, allowFallback: true) == nil)
+
+        // 7. Whitespace collapsing, invalid dates, pagination rows, and supported relative-age formats.
+        #expect(AntigravityPickerMatch.score(rowText: "Fix bug 2h", title: "Fix  bug", project: nil) == 4)
+        #expect(AntigravityPickerMatch.score(rowText: "Sprint Oct 99", title: "Sprint", project: nil) == nil)
+        #expect(AntigravityPickerMatch.score(rowText: "Show 3 more...", title: "Show", project: nil) == nil)
+        for age in ["now", "just now", "yesterday", "45s", "2m", "4h", "1d", "3w", "2mo", "1y", "5m ago", "Oct 25", "Nov 29, 2026", "2026-11-29"] {
+            #expect(AntigravityPickerMatch.score(rowText: "Test Thread \(age)", title: "Test Thread", project: nil) == 4)
+        }
+    }
+
+    @Test func desktopAppLivenessFollowsHostAppNotStalePid() {
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        // Pre-reboot Antigravity Desktop App conversation: old language_server PID (5094) is dead,
+        // while Antigravity.app is running again after reboot. Must NOT be reported as gone.
+        var agApp = SessionState(agent: .antigravity, sessionId: "9ac0bd04-b1e0-4000-8000-000000000001", at: t0)
+        agApp.status = .idle
+        agApp.agentPid = 5094
+        agApp.transcriptPath = "/Users/me/.gemini/antigravity/brain/9ac0bd04/transcript.jsonl"
+        #expect(agApp.isAntigravityApp)
+        #expect(!agApp.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        // When Antigravity.app is actually quit, it IS gone — even if another OS process reused the old PID.
+        #expect(agApp.isGone(isProcessAlive: { _ in true }, isHostAppRunning: { false }))
+        // Explicitly killed/ended Antigravity session stays gone even while the app runs.
+        var agEnded = agApp
+        agEnded.status = .ended
+        #expect(agEnded.isGone(isProcessAlive: { _ in true }, isHostAppRunning: { true }))
+
+        // Antigravity IDE follows the same host-app rule.
+        var agIDE = agApp
+        agIDE.transcriptPath = "/Users/me/.gemini/antigravity-ide/brain/9ac0bd04/transcript.jsonl"
+        #expect(agIDE.isAntigravityApp)
+        #expect(!agIDE.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(agIDE.isGone(isProcessAlive: { _ in true }, isHostAppRunning: { false }))
+
+        // Antigravity CLI (`agy`) is a per-session process: dead PID MUST still be gone even if Antigravity.app runs.
+        var agCLI = agApp
+        agCLI.transcriptPath = "/Users/me/.gemini/antigravity-cli/brain/9ac0bd04/transcript.jsonl"
+        agCLI.terminal = TerminalContext(termProgram: "waveterm", waveBlockId: "b1")
+        #expect(!agCLI.isAntigravityApp)
+        #expect(agCLI.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(!agCLI.isGone(isProcessAlive: { $0 == 5094 }, isHostAppRunning: { false }))
+
+        // Codex Desktop App shares one app-server PID across restarts: follows host app, not stale PID.
+        var codexApp = SessionState(agent: .codex, sessionId: "01a201be-6429-7492-8ef4-f196c20f5149", at: t0)
+        codexApp.status = .idle
+        codexApp.agentPid = 63326
+        codexApp.terminal = TerminalContext()
+        #expect(codexApp.isCodexApp)
+        #expect(!codexApp.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(codexApp.isGone(isProcessAlive: { _ in true }, isHostAppRunning: { false }))
+
+        // Codex CLI (even in a terminal without TERM_PROGRAM, identified by tty) still checks agentPid.
+        var codexCLI = codexApp
+        codexCLI.terminal = TerminalContext(tty: "/dev/ttys003")
+        #expect(!codexCLI.isCodexApp)
+        #expect(codexCLI.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(!codexCLI.isGone(isProcessAlive: { $0 == 63326 }, isHostAppRunning: { false }))
+
+        // Ordinary CLI agent (Claude Code) continues to follow agentPid.
+        var claude = SessionState(agent: .claudeCode, sessionId: "s-1", at: t0)
+        claude.status = .idle
+        claude.agentPid = 42000
+        #expect(claude.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
+        #expect(!claude.isGone(isProcessAlive: { $0 == 42000 }, isHostAppRunning: { false }))
     }
 }

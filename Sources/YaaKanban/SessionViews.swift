@@ -21,6 +21,7 @@ extension AgentKind {
         case .cline: "c.circle"
         case .omp: "o.circle"
         case .windsurf: "wind"
+        case .antigravity: "atom"
         case .custom: "puzzlepiece.extension"
         }
     }

@@ -18,10 +18,10 @@ public struct Usage: Codable, Equatable, Sendable {
     public var total: Int { input + output + cacheRead + cacheWrite }
 }
 
-/// Reads a Claude Code or Codex transcript incrementally: each call consumes the lines appended
-/// since the previous one, keeping totals and the latest assistant text of the current turn.
+/// Reads a Claude Code, Codex, or Antigravity transcript incrementally: each call consumes the lines
+/// appended since the previous one, keeping totals and the latest assistant text of the current turn.
 public struct TranscriptTally: Sendable {
-    public enum Format: Sendable { case claude, codex }
+    public enum Format: Sendable { case claude, codex, antigravity }
 
     public let format: Format
     public private(set) var usage = Usage()
@@ -85,6 +85,7 @@ public struct TranscriptTally: Sendable {
             switch format {
             case .claude: claudeLine(line)
             case .codex: codexLine(line)
+            case .antigravity: antigravityLine(line)
             }
         }
     }
@@ -160,6 +161,34 @@ public struct TranscriptTally: Sendable {
             if let t = TranscriptPeek.clip(parts.joined(separator: "\n")) { lastReply = t }
         case "function_call", "custom_tool_call":
             countTool(p["name"]?.string)
+        default: break
+        }
+    }
+
+    private mutating func antigravityLine(_ line: Data.SubSequence) {
+        let isPlanner = line.has("\"type\":\"PLANNER_RESPONSE\"")
+        let isUser = !isPlanner && line.has("\"type\":\"USER_INPUT\"")
+        guard isPlanner || isUser, let j = JSONValue.parse(Data(line)) else { return }
+        switch j["type"]?.string {
+        case "USER_INPUT":
+            lastReply = nil
+        case "PLANNER_RESPONSE":
+            // Antigravity's `input_tokens` is uncached input (disjoint from `cache_read_tokens`, like Claude Code).
+            let input = int(j["input_tokens"])
+            let cached = int(j["cache_read_tokens"])
+            let output = int(j["output_tokens"])
+            if input > 0 || cached > 0 || output > 0 {
+                usage.input += input
+                usage.cacheRead += cached
+                usage.output += output
+                if input > 0 || cached > 0 { usage.context = input + cached }
+            }
+            for tc in j["tool_calls"]?.array ?? [] {
+                countTool(tc["name"]?.string)
+            }
+            if let t = TranscriptPeek.clip(j["content"]?.string ?? j["response"]?.string) {
+                lastReply = t
+            }
         default: break
         }
     }

@@ -156,6 +156,28 @@ public enum SessionReducer {
             s.peek?.lastReply = nil
             clearAttention(&s)
 
+        case .invocationStart(let prompt):
+            if isBeforeLastTurn(s, e.at) { break }
+            let text = prompt ?? ""
+            if let i = s.turns.indices.last, s.turns[i].endedAt == nil {
+                if s.turns[i].prompt.isEmpty, !text.isEmpty {
+                    s.turns[i].prompt = text
+                    resume(&s)
+                    break
+                }
+                if text.isEmpty || text == s.turns[i].prompt {
+                    resume(&s)
+                    break
+                }
+                s.turns[i].endedAt = e.at
+                if s.status != .needsInput { s.turns[i].interrupted = true }
+            }
+            s.turns.append(Turn(id: s.turns.count + 1, prompt: text, startedAt: e.at, toolCount: 0))
+            s.status = .running
+            s.unreadSince = nil
+            s.peek?.lastReply = nil
+            clearAttention(&s)
+
         case .toolStart(let id, let name, let input):
             s.tools.append(ToolCall(id: id, name: name, summary: ToolSummary.summarize(tool: name, input: input),
                                     input: input.text, output: nil, isError: false, startedAt: e.at,
@@ -290,13 +312,12 @@ public enum SessionReducer {
     /// permission is resolved once tools move.
     private static func resume(_ s: inout SessionState) {
         if s.status == .stuck || s.status == .idle || s.status == .ended { s.status = .running }
-        if s.status == .needsInput && s.pendingPermission == nil && !lastToolIsAsk(s) { s.status = .running }
+        if s.status == .needsInput && s.pendingPermission == nil && !hasRunningAskTool(s) { s.status = .running }
         if s.status == .running { clearAttention(&s) }
     }
 
-    private static func lastToolIsAsk(_ s: SessionState) -> Bool {
-        guard let t = s.tools.last, t.isRunning else { return false }
-        return Normalizer.askTools.contains(t.name.lowercased())
+    private static func hasRunningAskTool(_ s: SessionState) -> Bool {
+        s.tools.contains { $0.isRunning && Normalizer.askTools.contains($0.name.lowercased()) }
     }
 
     /// A stop replayed late (spooled) that happened before the last turn began, or before a report

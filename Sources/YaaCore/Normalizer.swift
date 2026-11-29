@@ -3,15 +3,15 @@ import Foundation
 /// Turns a raw hook envelope into agent-neutral events.
 ///
 /// Claude Code, Codex, DeepSeek dsh (through its Claude hooks bridge), Qwen Code, Droid, ZCode and Kiro CLI
-/// share the Claude hook schema; Gemini CLI, Copilot CLI and Kimi Code are renamed into it. Cursor, Hermes, Cline and
-/// Windsurf have their own. OpenCode, pi and omp run YaaKanban's own plugin, which emits the "yaak" schema (see `Plugins.swift`).
+/// share the Claude hook schema; Gemini CLI, Copilot CLI and Kimi Code are renamed into it. Cursor, Hermes, Cline,
+/// Windsurf and Antigravity have their own. OpenCode, pi and omp run YaaKanban's own plugin, which emits the "yaak" schema (see `Plugins.swift`).
 public enum Normalizer {
     /// Payload key the CLI adds when it is blocking on a permission decision.
     public static let awaitingKey = "_yaak_awaiting"
 
     /// Tools that are themselves a question to the user.
     public static let askTools: Set<String> = ["askuserquestion", "request_user_input", "ask_user", "askquestion",
-                                               "ask_question", "ask_followup_question"]
+                                               "ask_question", "ask_followup_question", "ask_permission"]
 
     public static func normalize(_ env: HookEnvelope) -> [AgentEvent] {
         switch env.agent {
@@ -24,6 +24,7 @@ public enum Normalizer {
         case .cursor: return cursorSchema(env)
         case .cline: return clineSchema(env)
         case .windsurf: return windsurfSchema(env)
+        case .antigravity: return antigravitySchema(env)
         case .opencode, .pi, .omp: return yaakSchema(env)
         case .custom: return customSchema(env)
         }
@@ -409,6 +410,67 @@ public enum Normalizer {
         let id = syntheticToolId(tool, input)
         if event.hasPrefix("pre_") { return [ev(.toolStart(id: id, name: tool, input: input))] }
         return [ev(.toolEnd(id: id, name: tool, output: info["mcp_result"].map(\.text), isError: false))]
+    }
+
+    // MARK: Antigravity
+
+    /// Antigravity hooks (`~/.gemini/config/hooks.json`, camelCase protojson):
+    /// `conversationId`, `workspacePaths`, `cwd`, `transcriptPath`, `lastUserInput`,
+    /// `toolCall.{id, name, args}`, `error`, `terminationReason`.
+    static func antigravitySchema(_ env: HookEnvelope) -> [AgentEvent] {
+        let p = env.payload
+        guard let sid = p["conversationId"]?.string, !sid.isEmpty else { return [] }
+        // Antigravity runs global hooks with cwd set to `~/.gemini/config`; ignore that fallback.
+        let hookCwd = env.cwd.flatMap { $0.hasSuffix("/.gemini/config") ? nil : $0 }
+        let cwd = p["cwd"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+            ?? p["workspacePaths"]?.array?.compactMap(\.string).first { !$0.isEmpty }
+            ?? hookCwd
+        let transcript = p["transcriptPath"]?.string.flatMap {
+            $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath
+        }
+        func ev(_ kind: AgentEvent.Kind) -> AgentEvent {
+            AgentEvent(agent: .antigravity, sessionId: sid, at: env.receivedAt, kind: kind,
+                       cwd: cwd, transcriptPath: transcript, agentPid: env.agentPid, terminal: env.terminal)
+        }
+        let call = p["toolCall"] ?? .null
+        let tool = call["name"]?.string ?? "tool"
+        let args = call["args"] ?? .null
+        let toolId = call["id"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+            ?? syntheticToolId(tool, args)
+
+        switch p["hookEventName"]?.string ?? env.event {
+        case "SessionStart":
+            return [ev(.sessionStart)]
+        case "PreInvocation":
+            return [ev(.invocationStart(prompt: p["lastUserInput"]?.string))]
+        case "PreToolUse":
+            var out = [ev(.toolStart(id: toolId, name: tool, input: args))]
+            let lower = tool.lowercased()
+            if lower == "ask_permission" {
+                out.append(ev(.needsInput(antigravityPermissionText(args))))
+            } else if askTools.contains(lower) {
+                out.append(ev(.needsInput(askText(args))))
+            }
+            return out
+        case "PostToolUse":
+            let err = p["error"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+            return [ev(.toolEnd(id: toolId, name: tool, output: err, isError: err != nil))]
+        case "Stop":
+            let reason = p["terminationReason"]?.string?.lowercased() ?? ""
+            let canceled = ["user_canceled", "user_cancelled", "canceled", "cancelled"].contains(reason)
+            return [ev(canceled ? .interrupted(lastMessage: nil) : .turnEnd(lastMessage: nil))]
+        default:
+            return []
+        }
+    }
+
+    static func antigravityPermissionText(_ input: JSONValue) -> String {
+        if let reason = input["Reason"]?.string ?? input["reason"]?.string, !reason.isEmpty { return reason }
+        let parts = [input["Action"]?.string ?? input["action"]?.string,
+                     input["Target"]?.string ?? input["target"]?.string]
+            .compactMap { $0?.isEmpty == false ? $0 : nil }
+        if !parts.isEmpty { return parts.joined(separator: ": ") }
+        return String(localized: "Needs your input")
     }
 
     // MARK: YaaKanban plugins (OpenCode, pi, omp)

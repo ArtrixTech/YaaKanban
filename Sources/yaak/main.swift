@@ -177,12 +177,14 @@ func runHook(agent: AgentKind, event: String) -> Never {
     // those of whichever pane happened to start the daemon, not where the job is shown.
     let terminal = env["CLAUDE_CODE_SESSION_KIND"] == "bg" ? TerminalContext()
         : TerminalContext(environment: env, tty: pid.flatMap(ProcessUtil.tty(of:)))
+    let callerSessionId = CallerLink.envCaller(environment: env)
+    let calledByAgent = CallerLink.envCalledByAgent(agent: agent, environment: env)
     let envelope = HookEnvelope(agent: agent, event: event, receivedAt: at, agentPid: pid,
                                 cwd: option("--cwd") ?? FileManager.default.currentDirectoryPath,
                                 terminal: terminal, payload: payload,
                                 ancestorPids: pid.map { ProcessUtil.ancestors(of: $0) },
-                                // Claude Code's own hooks see the variable too: it is set for every child.
-                                calledByAgent: agent != .claudeCode && env["CLAUDECODE"] == "1" ? true : nil,
+                                calledByAgent: calledByAgent ? true : nil,
+                                callerSessionId: callerSessionId,
                                 customAgentId: customId,
                                 customFormat: customFormat)
 
@@ -207,7 +209,17 @@ func runHook(agent: AgentKind, event: String) -> Never {
     if !UnixSocket.send(Wire.encode(req), to: paths.socket.path, deadline: sendBy).sent {
         try? Wire.spool(req, paths: paths)
     }
+    if let out = hookOutput(agent, event: event) { print(out) }
     exit(0)
+}
+
+/// Required JSON stdout for agents whose hook runner parses every hook's reply.
+func hookOutput(_ agent: AgentKind, event: String) -> String? {
+    guard agent == .antigravity else { return nil }
+    switch event {
+    case "PreToolUse", "Stop": return #"{"decision":"allow"}"#
+    default: return "{}"
+    }
 }
 
 func decisionOutput(_ agent: AgentKind, _ d: PermissionDecision, customFormat: CustomAgentProtocol = .generic) -> String {

@@ -151,7 +151,6 @@ public struct DroidIntegration: Integration {
 public struct ZCodeIntegration: Integration {
     public let agent = AgentKind.zcode
     public init() {}
-    public var postInstallNote: String? { String(localized: "ZCode reads its hook config when a session starts: only sessions opened after installing will report.") }
 
     static let events: [(name: String, timeout: Int)] = [
         "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop",

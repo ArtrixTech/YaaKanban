@@ -66,7 +66,6 @@
 "Droid runs no hooks in untrusted folders: choose to trust the folder the first time you open droid in a project." = "Droid 在没信任过的文件夹里不运行任何 hook：第一次在某个项目里打开 droid 时选择信任。";
 "Droid has hooksDisabled set to true (~/.factory/settings.json or hooks.json), so it runs no hooks." = "Droid 的 hooksDisabled 是 true（~/.factory/settings.json 或 hooks.json），不会运行任何 hook。";
 "Re-enable them with /hooks in droid, or remove the setting, then come back here." = "在 droid 里输入 /hooks 重新启用，或删掉这一项，再回到这里即可。";
-"ZCode reads its hook config when a session starts: only sessions opened after installing will report." = "ZCode 在会话开始时读取 hook 配置：装好后新开的会话才会上报。";
 "ZCode's main hook switch is off (hooks.enabled in ~/.zcode/cli/config.json)." = "ZCode 的 hook 总开关没开（~/.zcode/cli/config.json 的 hooks.enabled）。";
 "Turn it on in ZCode under Settings → Hooks, or set hooks.enabled to true, then come back here." = "在 ZCode 的 设置 → Hooks 里打开，或把 hooks.enabled 改成 true，再回到这里即可。";
 "YaaKanban's %@ hooks are disabled in ZCode." = "YaaKanban 的 %@ hook 在 ZCode 里被关掉了。";
@@ -546,3 +545,27 @@
 "Unregistered" = "未注册";
 "Use `{session_id}` as a placeholder; it is shell-quoted automatically when resuming." = "使用 `{session_id}` 作为占位符，续接时会自动进行 shell 转义。";
 "YaaKanban's neutral JSON & CLI flags (`prompt`, `tool_start`, `tool_end`, `permission`, `turn_end`)." = "YaaKanban 通用 JSON 与命令行参数协议（`prompt`、`tool_start`、`tool_end`、`permission`、`turn_end`）。";
+
+/* Antigravity & new-agent reminders */
+"Tool approvals stay in Antigravity; questions still show as needs input." = "工具审批仍在 Antigravity 中进行，提问仍会显示为需要输入。";
+"YaaKanban's hook is disabled in Antigravity (~/.gemini/config/hooks.json)." = "YaaKanban 的 hook 在 Antigravity 里被关闭了（~/.gemini/config/hooks.json）。";
+"Re-enable it in Antigravity under Customizations → Hooks (or set \"enabled\": true), then come back here." = "在 Antigravity 的 Customizations → Hooks 里重新启用（或将 \"enabled\" 设为 true），再回到这里即可。";
+"Install Hook" = "安装 Hook";
+"New agent detected — %@" = "检测到新 Agent — %@";
+"%@ was found on this Mac. Install its YaaKanban hook to track sessions?" = "在这台 Mac 上发现了 %@。是否安装 YaaKanban hook 以追踪其会话？";
+"%lld new agents detected" = "检测到 %lld 个新 Agent";
+"%@ were found on this Mac. Update hooks in Settings to track their sessions?" = "在这台 Mac 上发现了 %@。是否前往设置更新 hook 以追踪会话？";
+"Open this conversation in Antigravity?" = "是否在 Antigravity 中打开此对话？";
+"Open in Antigravity" = "在 Antigravity 中打开";
+"New agent detected: %@" = "检测到新 Agent：%@";
+"Dismiss" = "忽略";
+"New agent: %@" = "新 Agent：%@";
+"%lld new agents found" = "发现 %lld 个新 Agent";
+"Update…" = "更新…";
+"New agent detected: %@. Update hooks to track sessions?" = "检测到新 Agent：%@。是否更新 hook 以追踪会话？";
+"Install All" = "全部安装";
+"Remind when a new agent is detected" = "检测到新 Agent 时提醒";
+"Notifies you to install hooks when a supported agent is newly found on this Mac." = "当在这台 Mac 上新检测到已支持的 Agent 时，提醒你安装 hook。";
+"No sessions yet" = "暂无会话";
+"1 session · %lld active" = "1 个会话 · %lld 个活跃";
+"%lld sessions · %lld active" = "%lld 个会话 · %lld 个活跃";

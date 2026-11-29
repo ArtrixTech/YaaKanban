@@ -108,8 +108,13 @@ final class UsageTracker: @unchecked Sendable {
             defer { busy = false }
             var out: [String: Result] = [:]
             for t in targets {
-                guard let format: TranscriptTally.Format = t.agent == .claudeCode ? .claude : t.agent == .codex ? .codex : nil
-                else { continue }
+                let format: TranscriptTally.Format? = switch t.agent {
+                case .claudeCode: .claude
+                case .codex: .codex
+                case .antigravity: .antigravity
+                default: nil
+                }
+                guard let format else { continue }
                 var entry = tallies[t.key]
                 if entry == nil {
                     guard let url = url(t) else { continue }
