@@ -807,7 +807,10 @@ final class AppModel {
                 }
                 if s.agent == .antigravity {
                     if s.parentId == nil, let root = antigravityIndex.rootParentId(for: s), root != s.sessionId {
-                        s.parentId = SessionState.key(.antigravity, root)
+                        let dbParent = SessionState.key(.antigravity, root)
+                        s.parentId = CallerLink.rootCaller(from: dbParent, excluding: s.id, among: sessions.values) {
+                            self.antigravityParentKey(forSessionKey: $0)
+                        }
                     }
                     if let t = antigravityIndex.title(for: s), t != s.peek?.title {
                         var peek = s.peek ?? TranscriptPeek()
@@ -1346,7 +1349,10 @@ final class AppModel {
             // negative results in `linkChecked` so a row whose metadata lands after its initial
             // insert still links on the next event or scan.
             guard let root = antigravityIndex.rootParentId(for: s), root != s.sessionId else { return }
-            let pk = SessionState.key(.antigravity, root)
+            let dbParent = SessionState.key(.antigravity, root)
+            guard let pk = CallerLink.rootCaller(from: dbParent, excluding: key, among: sessions.values, resolveParent: {
+                self.antigravityParentKey(forSessionKey: $0)
+            }) else { return }
             update(key, alert: false) { s in
                 guard var s else { return nil }
                 s.parentId = pk

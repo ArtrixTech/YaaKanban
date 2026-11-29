@@ -2046,6 +2046,32 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         Wire.drainSpool(paths: paths) { spooled.append($0) }
         #expect(spooled.count == cases.count)
         #expect(spooled.allSatisfy { $0.envelope.agent == .antigravity && $0.envelope.payload["conversationId"]?.string == "c-e2e" })
+
+        // Nested `agy` invoked from an Antigravity tool shell overwrites ANTIGRAVITY_CONVERSATION_ID
+        // with its own conversation ID while keeping ANTIGRAVITY_SOURCE_METADATA pointing at the caller.
+        let nested = Process()
+        nested.executableURL = yaak
+        nested.arguments = ["hook", "antigravity", "SessionStart"]
+        nested.environment = [
+            "HOME": dir.path,
+            "YAAK_HOME": dir.path,
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "c-child",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversationId":"c-outer","stepIndex":12}}"#,
+        ]
+        let nIn = Pipe(), nOut = Pipe()
+        nested.standardInput = nIn
+        nested.standardOutput = nOut
+        nested.standardError = FileHandle.nullDevice
+        try nested.run()
+        nIn.fileHandleForWriting.write(Data(#"{"conversationId":"c-child","hookEventName":"SessionStart"}"#.utf8))
+        nIn.fileHandleForWriting.closeFile()
+        nested.waitUntilExit()
+        #expect(nested.terminationStatus == 0)
+        var nestedSpooled: [WireRequest] = []
+        Wire.drainSpool(paths: paths) { nestedSpooled.append($0) }
+        #expect(nestedSpooled.count == 1)
+        #expect(nestedSpooled.first?.envelope.callerSessionId == "antigravity:c-outer")
     }
 }
 
@@ -2116,6 +2142,68 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
             "ANTIGRAVITY_AGENT": "1",
             "ANTIGRAVITY_CONVERSATION_ID": "   "
         ]) == nil)
+    }
+
+    /// When Antigravity invokes `agy` CLI via `run_command`, the child `agy` overwrites
+    /// `ANTIGRAVITY_CONVERSATION_ID` with its own conversation ID when running its hooks, while
+    /// keeping `ANTIGRAVITY_AGENT=1` and `ANTIGRAVITY_SOURCE_METADATA` intact from the caller's tool shell.
+    @Test func envCallerPrefersAntigravitySourceMetadataWhenConversationIdIsOverwritten() {
+        let nestedAgyEnv = [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversationId":"outer-conv-id","stepIndex":77,"toolCall":{"id":"call_1","name":"run_command"}}}"#,
+        ]
+        #expect(CallerLink.envCaller(environment: nestedAgyEnv) == "antigravity:outer-conv-id")
+
+        // Snake-case / top-level SourceMetadata shapes also extract the calling conversation ID.
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversation_id":"outer-snake"}}"#,
+        ]) == "antigravity:outer-snake")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"conversationId":"outer-top"}"#,
+        ]) == "antigravity:outer-top")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"rootConversationId":"outer-root"}"#,
+        ]) == "antigravity:outer-root")
+
+        // Malformed or empty source metadata falls back cleanly to ANTIGRAVITY_CONVERSATION_ID.
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "fallback-conv",
+            "ANTIGRAVITY_SOURCE_METADATA": "not-json",
+        ]) == "antigravity:fallback-conv")
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "fallback-conv",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversationId":"  "}}"#,
+        ]) == "antigravity:fallback-conv")
+
+        // Without ANTIGRAVITY_AGENT=1 (e.g. a user terminal), source metadata alone never links.
+        #expect(CallerLink.envCaller(environment: [
+            "ANTIGRAVITY_CONVERSATION_ID": "child-conv-id",
+            "ANTIGRAVITY_SOURCE_METADATA": #"{"tool":{"conversationId":"outer-conv-id"}}"#,
+        ]) == nil)
+
+        // End-to-end: nested `agy -p` folds under the outer Antigravity card and exits cleanly on SIGINT.
+        let outer = session(.antigravity, "outer-conv-id", pid: 100)
+        var child = session(.antigravity, "child-conv-id", pid: 350)
+        let callerKey = CallerLink.envCaller(environment: nestedAgyEnv)
+        child.parentId = CallerLink.caller(of: child, ancestors: [200, 100],
+                                           callerSessionId: callerKey,
+                                           among: [outer, child])
+        if callerKey != nil && callerKey != child.id { child.calledByAgent = true }
+        #expect(child.parentId == outer.id)
+        #expect(child.calledByAgent == true)
+        let afterExit = StuckDetector.evaluate(child, now: t0.addingTimeInterval(15), config: StuckConfig(),
+                                               isAlive: { _ in false })
+        #expect(afterExit?.status == .idle)
+        #expect(afterExit?.stuckReason == nil)
     }
 
     @Test func envCalledByAgentMarksForeignToolShellsWithoutSelfTrigger() {

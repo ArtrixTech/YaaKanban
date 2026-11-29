@@ -162,13 +162,43 @@ public enum CallerLink {
     static let hosts: Set<AgentKind> = [.cursor, .windsurf, .antigravity]
 
     /// Caller session key explicitly named by the spawning agent's tool environment, if any.
-    /// Antigravity injects `ANTIGRAVITY_AGENT=1` and `ANTIGRAVITY_CONVERSATION_ID=<id>` only on
-    /// agent tool shells, not on interactive terminals opened by the user.
+    /// Antigravity injects `ANTIGRAVITY_AGENT=1`, `ANTIGRAVITY_CONVERSATION_ID=<id>`, and
+    /// `ANTIGRAVITY_SOURCE_METADATA={"tool":{"conversationId":"<id>",...}}` only on agent tool
+    /// shells, not on interactive terminals opened by the user. A nested `agy` CLI overwrites
+    /// `ANTIGRAVITY_CONVERSATION_ID` with its own new conversation ID when firing its hooks while
+    /// preserving `ANTIGRAVITY_SOURCE_METADATA` intact, so prefer the tool metadata first and fall
+    /// back to `ANTIGRAVITY_CONVERSATION_ID`.
     public static func envCaller(environment env: [String: String]) -> String? {
-        guard env["ANTIGRAVITY_AGENT"] == "1",
-              let raw = env["ANTIGRAVITY_CONVERSATION_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else { return nil }
-        return SessionState.key(.antigravity, raw)
+        guard env["ANTIGRAVITY_AGENT"] == "1" else { return nil }
+        if let raw = sourceMetadataConversationId(env["ANTIGRAVITY_SOURCE_METADATA"]) {
+            return SessionState.key(.antigravity, raw)
+        }
+        if let raw = env["ANTIGRAVITY_CONVERSATION_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return SessionState.key(.antigravity, raw)
+        }
+        return nil
+    }
+
+    private static func sourceMetadataConversationId(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        else { return nil }
+        let tool = obj["tool"] as? [String: Any]
+        let candidates: [Any?] = [
+            tool?["conversationId"],
+            tool?["conversation_id"],
+            obj["conversationId"],
+            obj["conversation_id"],
+            obj["rootConversationId"],
+            obj["root_conversation_id"],
+        ]
+        for candidate in candidates {
+            if let id = (candidate as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                return id
+            }
+        }
+        return nil
     }
 
     /// Whether the process environment marks this hook as running inside another agent's tool shell.

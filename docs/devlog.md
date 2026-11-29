@@ -1,8 +1,22 @@
 # Devlog
 
+## fix(antigravity): fold tool-invoked nested agy CLI via ANTIGRAVITY_SOURCE_METADATA
+
+`PENDING` | 2026-11-29
+
+- **Changes**:
+  - Updated `CallerLink.envCaller(environment:)` (`Sources/YaaCore/Models.swift`) to extract the calling conversation ID from `ANTIGRAVITY_SOURCE_METADATA` (`tool.conversationId` / `tool.conversation_id` / top-level `conversationId` / `rootConversationId`) when `ANTIGRAVITY_AGENT=1`, before falling back to `ANTIGRAVITY_CONVERSATION_ID`.
+  - Updated `AppModel.ingest` and `AppModel.linkParent` (`Sources/YaaKanban/AppModel.swift`) to resolve DB-linked Antigravity parent IDs through `CallerLink.rootCaller`, keeping subagents spawned inside a tool-invoked `agy` session folded one level deep under the visible root card.
+  - Added regression unit tests and a real `yaak` CLI spool test in `Tests/YaaCoreTests/ReducerTests.swift`; updated `CHANGELOG.md`.
+- **Reason**: When an Antigravity conversation invokes `agy -p` through `run_command`, `agy` overwrites `ANTIGRAVITY_CONVERSATION_ID` with its own newly created conversation ID when running its hooks, while leaving `ANTIGRAVITY_AGENT=1` and `ANTIGRAVITY_SOURCE_METADATA={"tool":{"conversationId":"<caller>",...}}` intact. Because `CallerLink.envCaller` only read `ANTIGRAVITY_CONVERSATION_ID`, `callerSessionId` equaled the child's own ID and was discarded as a self-reference, leaving both `parentId` and `calledByAgent` nil. Every nested `agy -p` escaped onto the board as a top-level card, and any run interrupted mid-turn (e.g. SIGINT before `Stop`) surfaced as an orange `可能卡住 · 进程已退出` card instead of folding and settling cleanly on process exit.
+- **User feedback**: Reported two `agy-adrafinil-probe` (`Run \`sleep 30\` wi...`) cards showing `可能卡住` + `进程已退出`.
+- **Process**: Inspected live `history.sqlite` and `conversation_summaries.db`, confirming all 7 `/private/tmp/agy-adrafinil-probe` `agy -p` runs launched by Antigravity session `5afdba18` had `parentId = nil` and `calledByAgent = nil` (two SIGINT-terminated runs went `stuck` / `进程已退出`). Isolated probes with `YAAK_HOME` confirmed both nested `agy -p` (overwrites `ANTIGRAVITY_CONVERSATION_ID` with self while keeping `ANTIGRAVITY_AGENT=1` + `ANTIGRAVITY_SOURCE_METADATA`) and clean-env user-started `agy -p` (sets only `ANTIGRAVITY_CONVERSATION_ID`, neither `ANTIGRAVITY_AGENT` nor `ANTIGRAVITY_SOURCE_METADATA`). Verified red-to-green via `make build`, `make test`, `make l10n`, `make install`, and a post-install live isolated `agy -p` spool probe.
+- **Result**: Nested `agy` runs invoked from Antigravity tool shells now resolve `callerSessionId` to the calling conversation, fold cleanly under it, and settle silently on exit without triggering `可能卡住 · 进程已退出`; user-started `agy` sessions remain top-level.
+- **Notes**: Pre-existing `agy-adrafinil-probe` cards from before the fix were already dismissed by the user.
+
 ## fix(antigravity): fold tool-invoked CLI agents under calling conversation
 
-`PENDING` | 2026-11-28
+`d147760` | 2026-11-28
 
 - **Changes**:
   - Extended `HookEnvelope` (`Sources/YaaCore/Models.swift`) with optional backward-compatible `callerSessionId: String?` and added `CallerLink.envCaller(environment:)`, `CallerLink.envCalledByAgent(agent:environment:)`, and `CallerLink.rootCaller(from:excluding:among:resolveParent:)` (plus `callerSessionId` and `resolveParent` parameters on `CallerLink.caller`). Recognizes Antigravity's tool-shell environment (`ANTIGRAVITY_AGENT=1` + `ANTIGRAVITY_CONVERSATION_ID=<id>`) while keeping `.antigravity` in `CallerLink.hosts` so manually opened interactive terminals stay independent.
