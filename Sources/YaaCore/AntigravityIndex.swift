@@ -12,20 +12,27 @@ public struct AntigravitySummary: Equatable, Sendable {
     public var status: String?
     public var notFullyIdle: Bool
     public var killed: Bool
+    public var lastModifiedAt: Date?
 
     public init(title: String? = nil, parentId: String? = nil, sideQuestionParentId: String? = nil,
-                status: String? = nil, notFullyIdle: Bool = false, killed: Bool = false) {
+                status: String? = nil, notFullyIdle: Bool = false, killed: Bool = false,
+                lastModifiedAt: Date? = nil) {
         self.title = title
         self.parentId = parentId
         self.sideQuestionParentId = sideQuestionParentId
         self.status = status
         self.notFullyIdle = notFullyIdle
         self.killed = killed
+        self.lastModifiedAt = lastModifiedAt
     }
 
     /// True while Antigravity reports active work (planner running, or turn idle while waiting on
     /// background commands, subagents, workflows, or timers). Mirrors Antigravity's own `notFullyIdle`.
     public var isBackgroundWorking: Bool { !killed && notFullyIdle }
+
+    /// True when Antigravity reports the conversation completely idle: neither running nor holding
+    /// background commands/subagents/timers, and not killed.
+    public var isFullyIdle: Bool { !killed && !notFullyIdle && status == "CASCADE_RUN_STATUS_IDLE" }
 
     /// True when this conversation is a `/btw` side question hosted inside another conversation's side panel.
     public var isSideQuestion: Bool { sideQuestionParentId != nil }
@@ -53,6 +60,62 @@ public struct AntigravityJumpTarget: Equatable, Sendable {
 public final class AntigravityIndex {
     /// Synthetic background task id used to hold a stopped Antigravity turn while `not_fully_idle == 1`.
     public static let backgroundTaskId = "antigravity:background"
+    /// Grace window after `last_modified_time` before settling a `CASCADE_RUN_STATUS_IDLE` turn
+    /// whose `Stop` hook never arrived, so a normal `Stop` / `USER_CANCELED` hook always wins.
+    public static let idleSettleGrace: TimeInterval = 15
+
+    /// Reconciles an Antigravity session's lifecycle state against `conversation_summaries.db`.
+    /// Returns the updated state, or `nil` when no transition is needed.
+    public static func reconcile(
+        _ s: SessionState,
+        summary: AntigravitySummary,
+        now: Date,
+        isAlive: (Int32) -> Bool
+    ) -> SessionState? {
+        guard s.agent == .antigravity else { return nil }
+        // 1. Permanently killed (e.g. `manage_subagents(kill)` or `swarm(kill)`): Antigravity
+        // skips the `Stop` hook and shares `language_server`'s PID, so end the session from the DB.
+        if summary.killed {
+            guard s.status != .ended, s.status != .idle || s.parentId != nil else { return nil }
+            let at = max(s.lastEventAt, s.turns.last?.endedAt ?? s.lastEventAt, summary.lastModifiedAt ?? s.lastEventAt)
+            let e = AgentEvent(agent: .antigravity, sessionId: s.sessionId, at: at, kind: .sessionEnd)
+            let out = SessionReducer.apply(e, to: s)
+            return out == s ? nil : out
+        }
+        // 2. Held turn whose background work (`not_fully_idle`) has cleared.
+        let waiting = s.backgroundTasks?.contains(backgroundTaskId) == true
+        if waiting, !summary.isBackgroundWorking {
+            let e = AgentEvent(agent: .antigravity, sessionId: s.sessionId, at: s.lastEventAt,
+                               kind: .backgroundEnd(id: backgroundTaskId))
+            let out = SessionReducer.apply(e, to: s)
+            return out == s ? nil : out
+        }
+        // 3. Idle turn that Antigravity still reports as working in the background.
+        if !waiting, summary.isBackgroundWorking, s.status == .idle, s.dismissedAt == nil,
+           s.agentPid.map(isAlive) == true {
+            var cur = s
+            cur.backgroundTasks = (cur.backgroundTasks ?? []) + [backgroundTaskId]
+            cur.status = .running
+            cur.unreadSince = nil
+            cur.stuckReason = nil
+            return cur
+        }
+        // 4. Missed `Stop` fallback: DB reports completely idle (`CASCADE_RUN_STATUS_IDLE`,
+        // `not_fully_idle = 0`) strictly after our last hook event and settled past the hook
+        // delivery grace window, with no tool call in flight.
+        if !waiting, summary.isFullyIdle,
+           s.status == .running || s.status == .stuck,
+           s.runningTools.isEmpty, s.subagents.isEmpty,
+           let modifiedAt = summary.lastModifiedAt,
+           modifiedAt > s.lastEventAt.addingTimeInterval(1),
+           now.timeIntervalSince(modifiedAt) >= idleSettleGrace {
+            let e = AgentEvent(agent: .antigravity, sessionId: s.sessionId, at: modifiedAt,
+                               kind: .statusSnapshot(.idle))
+            let out = SessionReducer.apply(e, to: s)
+            return out == s ? nil : out
+        }
+        return nil
+    }
 
     private struct Cache {
         var dbMtime: Date?
@@ -178,20 +241,30 @@ public final class AntigravityIndex {
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 100)
 
+        let fullWithTimeSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed, raw_summary, last_modified_time FROM conversation_summaries;"
         let fullSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed, raw_summary FROM conversation_summaries;"
         let statusSQL = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, killed FROM conversation_summaries;"
         let legacySQL = "SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries;"
         var stmt: OpaquePointer?
         var hasStatusCols = true
         var hasRawSummary = true
-        if sqlite3_prepare_v2(db, fullSQL, -1, &stmt, nil) != SQLITE_OK {
-            hasRawSummary = false
-            if sqlite3_prepare_v2(db, statusSQL, -1, &stmt, nil) != SQLITE_OK {
-                hasStatusCols = false
-                guard sqlite3_prepare_v2(db, legacySQL, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        var hasLastModified = true
+        if sqlite3_prepare_v2(db, fullWithTimeSQL, -1, &stmt, nil) != SQLITE_OK {
+            hasLastModified = false
+            if sqlite3_prepare_v2(db, fullSQL, -1, &stmt, nil) != SQLITE_OK {
+                hasRawSummary = false
+                if sqlite3_prepare_v2(db, statusSQL, -1, &stmt, nil) != SQLITE_OK {
+                    hasStatusCols = false
+                    guard sqlite3_prepare_v2(db, legacySQL, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+                }
             }
         }
         defer { sqlite3_finalize(stmt) }
+
+        let fracFmt = ISO8601DateFormatter()
+        fracFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plainFmt = ISO8601DateFormatter()
+        plainFmt.formatOptions = [.withInternetDateTime]
 
         var out: [String: AntigravitySummary] = [:]
         var annotationSideParents: [String: String] = [:]
@@ -213,6 +286,11 @@ public final class AntigravityIndex {
                     rawMeta = parseRawSummary(Data(bytes: blob, count: len))
                 }
             }
+            let lastModifiedAt: Date? = hasLastModified
+                ? sqlite3_column_text(stmt, 7).flatMap {
+                    parseTimestamp(String(cString: $0), fractional: fracFmt, plain: plainFmt)
+                }
+                : nil
 
             for childId in rawMeta.sideQuestionIds where childId != id {
                 annotationSideParents[childId] = id
@@ -253,7 +331,8 @@ public final class AntigravityIndex {
                 parentId: parentId,
                 status: (rawStatus?.isEmpty == false) ? rawStatus : nil,
                 notFullyIdle: notFullyIdle,
-                killed: killed
+                killed: killed,
+                lastModifiedAt: lastModifiedAt
             )
         }
 
@@ -420,6 +499,33 @@ public final class AntigravityIndex {
                 return
             }
         }
+    }
+
+    /// Parses Go/SQLite `last_modified_time` strings (`2026-11-29 07:07:55.552543+00:00` or ISO-8601),
+    /// rejecting Go's zero time (`0001-01-01 00:00:00+00:00`).
+    static func parseTimestamp(_ raw: String, fractional: ISO8601DateFormatter? = nil,
+                               plain: ISO8601DateFormatter? = nil) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let iso: String
+        if let sp = trimmed.firstIndex(of: " ") {
+            iso = String(trimmed[..<sp]) + "T" + String(trimmed[trimmed.index(after: sp)...])
+        } else {
+            iso = trimmed
+        }
+        let fracFmt = fractional ?? {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return f
+        }()
+        let plainFmt = plain ?? {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            return f
+        }()
+        guard let date = fracFmt.date(from: iso) ?? plainFmt.date(from: iso),
+              date.timeIntervalSince1970 > 0 else { return nil }
+        return date
     }
 
     private static func readVarint(_ data: Data.SubSequence, _ i: inout Data.Index) -> UInt64? {

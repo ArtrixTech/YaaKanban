@@ -2870,4 +2870,186 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(index.rootParentId(ofConversationId: "cli-root", home: tmp) == nil)
         #expect(index.rootParentId(ofConversationId: "unknown", home: tmp) == nil)
     }
+
+    @Test func antigravityIndexParsesLastModifiedTimestamps() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yaak-ag-time-\(UUID().uuidString)")
+        let agDir = tmp.appendingPathComponent(".gemini/antigravity")
+        try FileManager.default.createDirectory(at: agDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let sql = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                raw_summary BLOB,
+                last_modified_time TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO conversation_summaries VALUES ('killed-sub', '', 'parent-1', 'CASCADE_RUN_STATUS_IDLE', 0, 1, NULL, '2026-11-29 07:07:55.552543+00:00');
+            INSERT INTO conversation_summaries VALUES ('short-frac', 'Short', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '2026-11-29 06:58:28.2621+00:00');
+            INSERT INTO conversation_summaries VALUES ('plain-ts', 'Plain', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, NULL, '2026-11-29 07:07:55+00:00');
+            INSERT INTO conversation_summaries VALUES ('zero-ts', 'Zero', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL, '0001-01-01 00:00:00+00:00');
+            """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let index = AntigravityIndex()
+        let killed = index.lookup(conversationId: "killed-sub", in: dbURL)
+        #expect(killed?.killed == true)
+        #expect(killed?.isFullyIdle == false)
+        #expect(killed?.isBackgroundWorking == false)
+        #expect(killed?.lastModifiedAt != nil)
+        #expect(abs((killed?.lastModifiedAt?.timeIntervalSince1970 ?? 0) - 1_795_936_075.552) < 0.01)
+
+        let shortFrac = index.lookup(conversationId: "short-frac", in: dbURL)
+        #expect(shortFrac?.isFullyIdle == true)
+        #expect(abs((shortFrac?.lastModifiedAt?.timeIntervalSince1970 ?? 0) - 1_795_935_508.262) < 0.01)
+
+        let plain = index.lookup(conversationId: "plain-ts", in: dbURL)
+        #expect(plain?.isFullyIdle == false)
+        #expect(plain?.isBackgroundWorking == true)
+        #expect(abs((plain?.lastModifiedAt?.timeIntervalSince1970 ?? 0) - 1_795_936_075.0) < 0.01)
+
+        // Go zero time (`0001-01-01 00:00:00+00:00`) is ignored as nil.
+        let zero = index.lookup(conversationId: "zero-ts", in: dbURL)
+        #expect(zero?.isFullyIdle == true)
+        #expect(zero?.lastModifiedAt == nil)
+    }
+
+    @Test func antigravityReconcileEndsKilledSubagentsAndWorkers() {
+        let base = Date(timeIntervalSince1970: 1_795_935_600)
+        let killedAt = base.addingTimeInterval(253)
+        let now = base.addingTimeInterval(6000)
+
+        // 1. Stuck subagent killed via `manage_subagents(kill)` (shared live language_server PID).
+        var sub = SessionState(agent: .antigravity, sessionId: "sub-killed", at: base)
+        sub.parentId = "antigravity:parent-1"
+        sub.agentPid = 5094
+        sub = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-killed", at: base,
+                                              kind: .toolStart(id: "t1", name: "run_command", input: .object(["CommandLine": .string("ifconfig")])),
+                                              agentPid: 5094), to: sub)
+        sub = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-killed", at: base.addingTimeInterval(1),
+                                              kind: .toolEnd(id: "t1", name: "run_command", output: "ok", isError: false),
+                                              agentPid: 5094), to: sub)
+        sub = StuckDetector.evaluate(sub, now: base.addingTimeInterval(400), config: StuckConfig(), isAlive: { $0 == 5094 })!
+        #expect(sub.status == .stuck)
+
+        let killedSummary = AntigravitySummary(
+            title: "DJOneHub Reliability Auditor",
+            parentId: "parent-1",
+            status: "CASCADE_RUN_STATUS_IDLE",
+            notFullyIdle: false,
+            killed: true,
+            lastModifiedAt: killedAt
+        )
+        let ended = AntigravityIndex.reconcile(sub, summary: killedSummary, now: now, isAlive: { $0 == 5094 })
+        #expect(ended?.status == .ended)
+        #expect(ended?.stuckReason == nil)
+        #expect(ended?.lastEventAt == killedAt)
+        #expect(Alerts.between(sub, ended!) == nil)
+        // Idempotent once ended.
+        #expect(AntigravityIndex.reconcile(ended!, summary: killedSummary, now: now, isAlive: { $0 == 5094 }) == nil)
+
+        // 2. Running subagent killed mid-tool + held on background task -> ends tool and goes `.ended` (no `.done` alert).
+        var midTool = SessionState(agent: .antigravity, sessionId: "sub-tool", at: base)
+        midTool.parentId = "antigravity:parent-1"
+        midTool.backgroundTasks = [AntigravityIndex.backgroundTaskId]
+        midTool = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-tool", at: base,
+                                                  kind: .toolStart(id: "t2", name: "run_command", input: .null),
+                                                  agentPid: 5094), to: midTool)
+        let midEnded = AntigravityIndex.reconcile(midTool, summary: killedSummary, now: killedAt, isAlive: { $0 == 5094 })
+        #expect(midEnded?.status == .ended)
+        #expect(midEnded?.runningTools.isEmpty == true)
+        #expect(midEnded?.tools.last?.endedAt == killedAt)
+        #expect(midEnded?.backgroundTasks == nil)
+        #expect(Alerts.between(midTool, midEnded!) == nil)
+
+        // 3. Needs-input subagent killed -> clears attention and goes `.ended`.
+        var asking = SessionState(agent: .antigravity, sessionId: "sub-ask", at: base)
+        asking.parentId = "antigravity:parent-1"
+        asking = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-ask", at: base,
+                                                 kind: .needsInput("Approve?"), agentPid: 5094), to: asking)
+        let askEnded = AntigravityIndex.reconcile(asking, summary: killedSummary, now: killedAt, isAlive: { $0 == 5094 })
+        #expect(askEnded?.status == .ended)
+        #expect(askEnded?.needsInputMessage == nil)
+
+        // 4. Idle subagent killed during linger -> immediately `.ended` so it drops from parent card.
+        var idleSub = SessionState(agent: .antigravity, sessionId: "sub-idle", at: base)
+        idleSub.parentId = "antigravity:parent-1"
+        idleSub = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-idle", at: base,
+                                                  kind: .invocationStart(prompt: nil)), to: idleSub)
+        idleSub = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "sub-idle", at: base.addingTimeInterval(5),
+                                                  kind: .turnEnd(lastMessage: nil)), to: idleSub)
+        #expect(idleSub.status == .idle)
+        let idleSubEnded = AntigravityIndex.reconcile(idleSub, summary: killedSummary, now: killedAt, isAlive: { $0 == 5094 })
+        #expect(idleSubEnded?.status == .ended)
+
+        // 5. Already-idle top-level session is left untouched so pending review state is never wiped.
+        var idleTop = SessionState(agent: .antigravity, sessionId: "top-idle", at: base)
+        idleTop = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "top-idle", at: base,
+                                                  kind: .invocationStart(prompt: "hi")), to: idleTop)
+        idleTop = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "top-idle", at: base.addingTimeInterval(5),
+                                                  kind: .turnEnd(lastMessage: nil)), to: idleTop)
+        #expect(AntigravityIndex.reconcile(idleTop, summary: killedSummary, now: killedAt, isAlive: { $0 == 5094 }) == nil)
+    }
+
+    @Test func antigravityReconcileSettlesMissedStopAndBackgroundHolds() {
+        let base = Date(timeIntervalSince1970: 1_795_936_000)
+
+        var s = SessionState(agent: .antigravity, sessionId: "ag-miss", at: base)
+        s = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base,
+                                            kind: .invocationStart(prompt: "Audit"), agentPid: 5094), to: s)
+        s = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base.addingTimeInterval(10),
+                                            kind: .toolStart(id: "t1", name: "read_file", input: .null), agentPid: 5094), to: s)
+        s = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base.addingTimeInterval(11),
+                                            kind: .toolEnd(id: "t1", name: "read_file", output: "ok", isError: false), agentPid: 5094), to: s)
+
+        // Stale DB row from before lastEventAt + 1 s (e.g. new turn before DB flushes RUNNING): must NOT settle.
+        let staleIdle = AntigravitySummary(status: "CASCADE_RUN_STATUS_IDLE", notFullyIdle: false, killed: false,
+                                           lastModifiedAt: base.addingTimeInterval(11.5))
+        #expect(AntigravityIndex.reconcile(s, summary: staleIdle, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+
+        // Fresh DB idle within grace window (< 15 s): waits so a real `Stop` / `USER_CANCELED` hook wins.
+        let freshIdle = AntigravitySummary(status: "CASCADE_RUN_STATUS_IDLE", notFullyIdle: false, killed: false,
+                                           lastModifiedAt: base.addingTimeInterval(20))
+        #expect(AntigravityIndex.reconcile(s, summary: freshIdle, now: base.addingTimeInterval(30), isAlive: { $0 == 5094 }) == nil)
+
+        // Still running or holding background work: must NOT settle.
+        let stillRunning = AntigravitySummary(status: "CASCADE_RUN_STATUS_RUNNING", notFullyIdle: true, killed: false,
+                                              lastModifiedAt: base.addingTimeInterval(20))
+        #expect(AntigravityIndex.reconcile(s, summary: stillRunning, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+        let bgWorking = AntigravitySummary(status: "CASCADE_RUN_STATUS_IDLE", notFullyIdle: true, killed: false,
+                                           lastModifiedAt: base.addingTimeInterval(20))
+        #expect(AntigravityIndex.reconcile(s, summary: bgWorking, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+
+        // Tool in flight (e.g. awaiting Antigravity UI approval): must NOT settle.
+        let withTool = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base.addingTimeInterval(12),
+                                                       kind: .toolStart(id: "t2", name: "run_command", input: .null), agentPid: 5094), to: s)
+        #expect(AntigravityIndex.reconcile(withTool, summary: freshIdle, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+
+        // Needs input (`ask_question` / `ask_permission`): must NOT settle.
+        let asking = SessionReducer.apply(AgentEvent(agent: .antigravity, sessionId: "ag-miss", at: base.addingTimeInterval(12),
+                                                     kind: .needsInput("Pick one"), agentPid: 5094), to: s)
+        #expect(AntigravityIndex.reconcile(asking, summary: freshIdle, now: base.addingTimeInterval(60), isAlive: { $0 == 5094 }) == nil)
+
+        // Past grace window with no running tools and `lastModifiedAt > lastEventAt + 1 s`: settles cleanly to `.idle`.
+        let settled = AntigravityIndex.reconcile(s, summary: freshIdle, now: base.addingTimeInterval(40), isAlive: { $0 == 5094 })
+        #expect(settled?.status == .idle)
+        #expect(settled?.turns.last?.endedAt == base.addingTimeInterval(20))
+        #expect(settled?.lastEventAt == base.addingTimeInterval(11))
+
+        // Idle session whose DB still reports `not_fully_idle = 1` with live process re-holds as running, then settles when cleared.
+        let reheld = AntigravityIndex.reconcile(settled!, summary: bgWorking, now: base.addingTimeInterval(45), isAlive: { $0 == 5094 })
+        #expect(reheld?.status == .running)
+        #expect(reheld?.backgroundTasks == [AntigravityIndex.backgroundTaskId])
+        let released = AntigravityIndex.reconcile(reheld!, summary: freshIdle, now: base.addingTimeInterval(50), isAlive: { $0 == 5094 })
+        #expect(released?.status == .idle)
+        #expect(released?.backgroundTasks == nil)
+    }
 }

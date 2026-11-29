@@ -812,10 +812,16 @@ final class AppModel {
                             self.antigravityParentKey(forSessionKey: $0)
                         }
                     }
-                    if let t = antigravityIndex.title(for: s), t != s.peek?.title {
-                        var peek = s.peek ?? TranscriptPeek()
-                        peek.title = t
-                        s.peek = peek
+                    if let summary = antigravityIndex.summary(for: s) {
+                        if let t = summary.title, t != s.peek?.title {
+                            var peek = s.peek ?? TranscriptPeek()
+                            peek.title = t
+                            s.peek = peek
+                        }
+                        if summary.killed,
+                           let ended = AntigravityIndex.reconcile(s, summary: summary, now: ev.at, isAlive: ProcessUtil.isAlive) {
+                            s = ended
+                        }
                     }
                 }
                 if env.calledByAgent == true || (env.callerSessionId != nil && env.callerSessionId != s.id) {
@@ -831,7 +837,7 @@ final class AppModel {
                 // normal turn, recheck quickly so the card settles without waiting for the 5 s scan.
                 for delay in [0.7, 2.0] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        self?.syncAntigravityBackground(for: sessionKey, alert: alert)
+                        self?.syncAntigravityState(for: sessionKey, alert: alert)
                     }
                 }
             }
@@ -1391,7 +1397,7 @@ final class AppModel {
         }
     }
 
-    /// Refreshes real conversation titles, subagent parent links, and background-work state for
+    /// Refreshes real conversation titles, subagent parent links, and lifecycle state for
     /// Antigravity sessions from `conversation_summaries.db` (cached by DB + WAL mtime).
     private func syncAllAntigravityMetadata(alert: Bool) {
         for key in Array(sessions.keys) {
@@ -1402,29 +1408,22 @@ final class AppModel {
                 peek.title = t
                 setPeek(key, peek)
             }
-            syncAntigravityBackground(for: key, alert: alert)
+            syncAntigravityState(for: key, alert: alert)
         }
     }
 
-    /// Reconciles an Antigravity session's held background-work state against `conversation_summaries.db`.
-    private func syncAntigravityBackground(for key: String, alert: Bool) {
+    /// Reconciles an Antigravity session's lifecycle state (killed subagents, held background work,
+    /// and missed-Stop idle turns) against `conversation_summaries.db`.
+    private func syncAntigravityState(for key: String, alert: Bool) {
         guard let s = sessions[key], s.agent == .antigravity,
               let summary = antigravityIndex.summary(for: s) else { return }
-        let waiting = s.backgroundTasks?.contains(AntigravityIndex.backgroundTaskId) == true
-        if waiting, !summary.isBackgroundWorking {
-            let e = AgentEvent(agent: .antigravity, sessionId: s.sessionId, at: s.lastEventAt,
-                               kind: .backgroundEnd(id: AntigravityIndex.backgroundTaskId))
-            update(key, alert: alert) { SessionReducer.apply(e, to: $0) }
-        } else if !waiting, summary.isBackgroundWorking, s.status == .idle, s.dismissedAt == nil,
-                  s.agentPid.map(ProcessUtil.isAlive) == true {
-            update(key, alert: false) { cur in
-                guard var cur, cur.status == .idle, cur.dismissedAt == nil else { return nil }
-                cur.backgroundTasks = (cur.backgroundTasks ?? []) + [AntigravityIndex.backgroundTaskId]
-                cur.status = .running
-                cur.unreadSince = nil
-                cur.stuckReason = nil
-                return cur
-            }
+        let now = Date()
+        guard let next = AntigravityIndex.reconcile(s, summary: summary, now: now, isAlive: ProcessUtil.isAlive) else { return }
+        // Re-holding an idle turn (`idle -> running`) or ending a killed one must not alert.
+        let shouldAlert = alert && next.status == .idle
+        update(key, alert: shouldAlert) { cur in
+            guard let cur else { return nil }
+            return AntigravityIndex.reconcile(cur, summary: summary, now: now, isAlive: ProcessUtil.isAlive)
         }
     }
 

@@ -1,8 +1,25 @@
 # Devlog
 
-## fix(antigravity): fold tool-invoked nested agy CLI via ANTIGRAVITY_SOURCE_METADATA
+## fix(antigravity): end killed subagents and reconcile missed-Stop idle state
 
 `PENDING` | 2026-11-29
+
+- **Changes**:
+  - Extended `AntigravitySummary` and `AntigravityIndex` (`Sources/YaaCore/AntigravityIndex.swift`) to read `last_modified_time` (with 4-tier SQL schema fallback keeping 7/6/3-column compatibility and rejecting Go zero timestamps), expose `isFullyIdle` (`!killed && !notFullyIdle && status == "CASCADE_RUN_STATUS_IDLE"`), and centralize lifecycle reconciliation in `AntigravityIndex.reconcile(_:summary:now:isAlive:)`:
+    1. `summary.killed == true`: immediately ends active sessions (`.running`/`.stuck`/`.needsInput`) and lingering `.idle` subagents via `.sessionEnd` at `max(lastEventAt, lastTurnEnded, lastModifiedAt)` (without alerting or wiping already-idle top-level review state).
+    2. Held background-work release (`not_fully_idle` cleared) and background-work re-hold (existing behavior).
+    3. Missed-`Stop` fallback: settles `.running`/`.stuck` turns with no running tools once `isFullyIdle` has `lastModifiedAt > lastEventAt + 1 s` and has settled past `idleSettleGrace` (15 s) so normal `Stop`/`USER_CANCELED` hooks always win.
+  - Updated `AppModel` (`Sources/YaaKanban/AppModel.swift`) to delegate Antigravity lifecycle sync (`syncAntigravityState`) to `AntigravityIndex.reconcile` and guard `ingest` against late/spooled hooks reviving already-killed conversations.
+  - Added regression unit tests in `Tests/YaaCoreTests/ReducerTests.swift` (`antigravityIndexParsesLastModifiedTimestamps`, `antigravityReconcileEndsKilledSubagentsAndWorkers`, `antigravityReconcileSettlesMissedStopAndBackgroundHolds`); updated `CHANGELOG.md`.
+- **Reason**: Killing an Antigravity subagent via `manage_subagents(kill)` (or `swarm(kill)`) sets `killed = 1`, `status = CASCADE_RUN_STATUS_IDLE`, `not_fully_idle = 0` in `conversation_summaries.db` without firing Antigravity's `Stop` hook. Because Antigravity conversations share one long-lived `language_server` PID, `StuckDetector` saw the process alive and flagged the already-exited subagent (`DJOneHub Reliability Auditor`, `60a787a1`) as stuck (`96 分钟无新事件`) permanently inside its parent card (`评估 djonehub 4G 接入可靠性`).
+- **User feedback**: Screenshot of `评估 djonehub 4G 接入可靠性` showing stuck subagent `DJOneHub Rel... 96 分钟无新... 1时36分` with note "还有一个要修，这个subagent已经退出了。".
+- **Process**: Verified live `history.sqlite`, `conversation_summaries.db`, and parent transcript `82c18eab` L122–L123 confirming `manage_subagents(Action="kill")` killed `60a787a1` at `15:07:55+08:00` (`killed=1`, `status=CASCADE_RUN_STATUS_IDLE`, `not_fully_idle=0`, no `Stop` hook, shared `language_server` PID `5094`), and audited all 108 Antigravity sessions across both DBs. Verified `make build` (0 new warnings), `make test` (all suites passing), `make l10n` (523 keys, 0 problems), `make install`, and confirmed live `history.sqlite` immediately transitioned `60a787a1` to `ended`.
+- **Result**: Killed Antigravity subagents and workers end cleanly without turning stuck or lingering under their parent card; existing stuck row `60a787a1` self-healed on launch.
+- **Notes**: `AntigravityIndex.parseTimestamp` handles Go's variable-length fractional seconds (0–9 digits) and filters out Go zero times (`0001-01-01 00:00:00+00:00`) found in `antigravity-cli`.
+
+## fix(antigravity): fold tool-invoked nested agy CLI via ANTIGRAVITY_SOURCE_METADATA
+
+`a3ed1b6` | 2026-11-29
 
 - **Changes**:
   - Updated `CallerLink.envCaller(environment:)` (`Sources/YaaCore/Models.swift`) to extract the calling conversation ID from `ANTIGRAVITY_SOURCE_METADATA` (`tool.conversationId` / `tool.conversation_id` / top-level `conversationId` / `rootConversationId`) when `ANTIGRAVITY_AGENT=1`, before falling back to `ANTIGRAVITY_CONVERSATION_ID`.
