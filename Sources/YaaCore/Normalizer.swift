@@ -32,8 +32,16 @@ public enum Normalizer {
 
     // MARK: Claude Code / Codex
 
+    /// Cursor 3.25+ executes `~/.claude/settings.json` hooks alongside `~/.cursor/hooks.json`,
+    /// stamping `cursor_version` on the stdin JSON. Ignore those in the `claude-code` hook path so
+    /// Cursor sessions never duplicate under Claude Code.
+    public static func isCursorSpoofedClaudeHook(agent: AgentKind, payload: JSONValue) -> Bool {
+        agent == .claudeCode && payload["cursor_version"]?.string != nil
+    }
+
     static func claudeSchema(_ env: HookEnvelope) -> [AgentEvent] {
         let p = env.payload
+        if isCursorSpoofedClaudeHook(agent: env.agent, payload: p) { return [] }
         guard let sid = p["session_id"]?.string else { return [] }
         if isCodexBackground(env.agent, transcriptPath: p["transcript_path"]?.string) { return [] }
         let subagent = p["agent_id"]?.string
@@ -279,13 +287,31 @@ public enum Normalizer {
         switch p["hook_event_name"]?.string ?? env.event {
         case "sessionStart": return [ev(.sessionStart)]
         case "beforeSubmitPrompt": return [ev(.promptSubmitted(p["prompt"]?.string ?? ""))]
-        case "preToolUse": return [ev(.toolStart(id: toolId, name: tool, input: input))]
+        case "preToolUse":
+            var out = [ev(.toolStart(id: toolId, name: tool, input: input))]
+            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input)))) }
+            return out
         case "postToolUse":
             let out = (p["tool_output"] ?? p["tool_response"]).map(\.text)
             return [ev(.toolEnd(id: toolId, name: tool, output: out, isError: false))]
         case "postToolUseFailure":
-            return [ev(.toolEnd(id: toolId, name: tool, output: p["error_message"]?.string, isError: true))]
-        case "stop": return [ev(p["status"]?.string == "aborted" ? .interrupted(lastMessage: nil) : .turnEnd(lastMessage: nil))]
+            let err = p["error_message"]?.string ?? p["error"]?["message"]?.string ?? p["error"]?.text
+            return [ev(.toolEnd(id: toolId, name: tool, output: err, isError: true))]
+        case "stop":
+            var out: [AgentEvent] = []
+            let rawInput = nonNegativeInt(p["input_tokens"])
+            let output = nonNegativeInt(p["output_tokens"])
+            let cacheRead = nonNegativeInt(p["cache_read_tokens"])
+            let cacheWrite = nonNegativeInt(p["cache_write_tokens"])
+            if rawInput > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0 {
+                // Cursor's `input_tokens` includes cached tokens on OpenAI/Grok-style models;
+                // subtract only when `rawInput >= cached` so exclusive Anthropic payloads stay intact.
+                let cached = cacheRead + cacheWrite
+                let uncached = rawInput >= cached ? rawInput - cached : rawInput
+                out.append(ev(.usageDelta(input: uncached, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite)))
+            }
+            out.append(ev(p["status"]?.string == "aborted" ? .interrupted(lastMessage: nil) : .turnEnd(lastMessage: nil)))
+            return out
         case "sessionEnd": return [ev(.sessionEnd)]
         default: return []
         }
@@ -616,9 +642,20 @@ public enum Normalizer {
     }
 
     static func askText(_ input: JSONValue) -> String {
-        if let qs = input["questions"]?.array, let q = qs.first?["question"]?.string {
+        func nonEmpty(_ s: String?) -> String? {
+            guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+            return t
+        }
+        if let qs = input["questions"]?.array,
+           let q = nonEmpty(qs.first?["question"]?.string) ?? nonEmpty(qs.first?["prompt"]?.string) {
             return qs.count > 1 ? String(localized: "\(q) (\(qs.count) questions)") : q
         }
-        return input["question"]?.string ?? input["prompt"]?.string ?? String(localized: "Agent asked a question")
+        return nonEmpty(input["question"]?.string) ?? nonEmpty(input["prompt"]?.string) ?? nonEmpty(input["title"]?.string)
+            ?? String(localized: "Agent asked a question")
+    }
+
+    static func nonNegativeInt(_ v: JSONValue?) -> Int {
+        guard let n = v?.number, n.isFinite, n > 0, n < Double(Int.max) else { return 0 }
+        return Int(n)
     }
 }

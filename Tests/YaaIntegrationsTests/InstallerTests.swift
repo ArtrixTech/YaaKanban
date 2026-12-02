@@ -152,7 +152,11 @@ private func json(_ url: URL) throws -> [String: Any] {
         try Installer.apply(try i.plan(install: true, home: home, yaak: yaak))
         let root = try json(home.appendingPathComponent(".cursor/hooks.json"))
         #expect(root["version"] as? Int == 1)
-        #expect(((root["hooks"] as! [String: Any])["stop"] as! [[String: Any]]).count == 1)
+        let hooks = root["hooks"] as! [String: Any]
+        for event in ["beforeSubmitPrompt", "preToolUse", "postToolUse", "postToolUseFailure", "stop"] {
+            #expect((hooks[event] as? [[String: Any]])?.count == 1)
+        }
+        #expect(hooks["sessionEnd"] == nil)
         try Installer.apply(try i.plan(install: false, home: home, yaak: yaak))
         #expect(i.status(home: home) == .notInstalled)
     }

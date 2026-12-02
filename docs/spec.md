@@ -20,7 +20,7 @@ Decisions below were agreed with the user on 2026-10-20 (grilling session).
 - Like Adrafinil: write entries into each agent's native hook/plugin location; idempotent install/uninstall; coexist with Adrafinil.
   - Claude Code: `~/.claude/settings.json` hooks.
   - Codex: `~/.codex/hooks.json` only (not `notify`, which is single-slot and already taken). Append only; the user must trust via `/hooks`.
-  - Cursor: `~/.cursor/hooks.json`.
+  - Cursor: `~/.cursor/hooks.json` (`beforeSubmitPrompt`, `preToolUse`, `postToolUse`, `postToolUseFailure`, `stop`; `sessionEnd` is intentionally omitted because Cursor IDE shares one extension-host PID across chats). Extended 2026-12-02: reads real conversation titles and context-window usage from `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (`cursorDiskKV` single-key lookups off the main thread, cached by DB + WAL stamp); silently retires live unpinned predecessor sessions superseded by Cursor's `move_agent_to_root` workspace migration; drops duplicate `claude-code` hook invocations stamped with `cursor_version`; handles Cursor `AskQuestion` / `AskUserQuestion` (`questions[0].prompt` / `title`) as needs input; records per-turn token usage from `stop` payloads (without double-counting cache or duplicate stops); and parses Cursor `.jsonl` transcripts (`role: user/assistant`, unwrapping `<user_query>`) for reply previews.
   - OpenCode: `~/.config/opencode/plugins/yaakanban.ts`.
   - pi: `~/.pi/agent/extensions/yaakanban.ts`.
   - Hermes: `hooks:` in `~/.hermes/config.yaml`, edited line by line; each item and each key we add carries `# yaakanban`.

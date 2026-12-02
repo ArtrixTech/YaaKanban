@@ -302,6 +302,18 @@ public enum SessionReducer {
             s.unlistedTasks = pending.isEmpty ? nil : pending
             settleHeldTurn(&s)
 
+        case .usageDelta(let input, let output, let cacheRead, let cacheWrite):
+            if isBeforeLastTurn(s, e.at) { break }
+            let alreadySettled = (s.status == .idle || s.status == .ended)
+                && (s.turns.last?.endedAt != nil || (s.turns.isEmpty && existing != nil))
+            if alreadySettled { break }
+            var u = s.usage ?? Usage()
+            u.input += max(0, input)
+            u.output += max(0, output)
+            u.cacheRead += max(0, cacheRead)
+            u.cacheWrite += max(0, cacheWrite)
+            s.usage = u
+
         case .statusSnapshot, .titleChanged, .parked, .interruptSeen:
             break
         }

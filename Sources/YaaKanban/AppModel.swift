@@ -29,6 +29,7 @@ final class AppModel {
     @ObservationIgnored lazy var jumper = TerminalJumper(settings: settings)
     @ObservationIgnored private let scanner = ClaudeSessionScanner()
     @ObservationIgnored private let antigravityIndex = AntigravityIndex()
+    @ObservationIgnored private let cursorIndex = CursorIndex()
     /// Opt-in anonymous daily reports (off unless the user turned them on).
     let telemetry: TelemetryReporter
     let updater = Updater()
@@ -313,6 +314,7 @@ final class AppModel {
         }
         let spooled = Wire.drainSpool(paths: paths) { ingest($0.envelope, alert: false) }
         telemetry.count(.spoolReplay, by: spooled)
+        reconcileCursorMigrations()
 
         notifier.onAction = { [weak self] key, requestId, action in
             self?.handleNotificationAction(key: key, requestId: requestId, action: action)
@@ -347,7 +349,8 @@ final class AppModel {
         })
         // Common modes: keep going while a dialog or menu is open.
         for t in timers { RunLoop.main.add(t, forMode: .common) }
-        scan()
+        let recentCursorKeys = sorted(sessions.values.filter { $0.agent == .cursor }).prefix(20).map(\.id)
+        scan(extraCursorKeys: recentCursorKeys)
 
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -843,6 +846,12 @@ final class AppModel {
             }
         }
         if let key { linkParent(key) }
+        if env.agent == .cursor {
+            reconcileCursorMigrations()
+            if let key, env.event == "beforeSubmitPrompt" || env.event == "stop" {
+                syncCursorMetadata(for: [key])
+            }
+        }
         return key
     }
 
@@ -994,7 +1003,7 @@ final class AppModel {
         }
     }
 
-    private func scan() {
+    private func scan(extraCursorKeys: [String] = []) {
         // A hook that missed its send deadline while the app was busy spooled its event; it is
         // still news a few seconds on, so it alerts like a live one.
         telemetry.count(.spoolReplay, by: Wire.drainSpool(paths: paths) { ingest($0.envelope, alert: true) })
@@ -1008,11 +1017,18 @@ final class AppModel {
         syncAllAntigravityMetadata(alert: true)
         dropUnlistedTasks()
         // Titles for every live session; for unhooked ones also the latest prompt and reply.
-        var transcripts: [(key: String, url: URL, at: Date)] = []
+        var transcripts: [(key: String, agent: AgentKind, url: URL, at: Date)] = []
+        var cursorKeys = extraCursorKeys
+        let now = Date()
         for s in activeSessions {
             switch s.agent {
             case .claudeCode:
-                if let url = scanner.changedTranscript(s) { transcripts.append((s.id, url, s.lastEventAt)) }
+                if let url = scanner.changedTranscript(s) { transcripts.append((s.id, s.agent, url, s.lastEventAt)) }
+            case .cursor:
+                if let url = scanner.changedTranscript(s) { transcripts.append((s.id, s.agent, url, s.lastEventAt)) }
+                if s.status != .idle || s.peek?.title == nil || now.timeIntervalSince(s.lastEventAt) < 600 {
+                    cursorKeys.append(s.id)
+                }
             case .codex:
                 if let t = scanner.codexTitle(s.sessionId), t != s.peek?.title {
                     var peek = s.peek ?? TranscriptPeek()
@@ -1022,10 +1038,13 @@ final class AppModel {
             default: break
             }
         }
+        if !cursorKeys.isEmpty { syncCursorMetadata(for: cursorKeys) }
         // Up to 512 KB of JSON lines each: read and parsed in the background.
         if !transcripts.isEmpty {
             peekQueue.async { [weak self] in
-                let read = transcripts.compactMap { t in TranscriptPeek.read(t.url).map { (t.key, t.at, $0) } }
+                let read = transcripts.compactMap { t in
+                    TranscriptPeek.read(t.url, readTitles: t.agent != .cursor).map { (t.key, t.at, $0) }
+                }
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self else { return }
@@ -1036,7 +1055,10 @@ final class AppModel {
                                 self.sessions[key].map { self.scanner.forgetTranscript($0) }
                                 continue
                             }
-                            self.setPeek(key, peek)
+                            var merged = peek
+                            if merged.title == nil { merged.title = s.peek?.title }
+                            if merged.lastPrompt == nil { merged.lastPrompt = s.peek?.lastPrompt }
+                            self.setPeek(key, merged)
                         }
                     }
                 }
@@ -1432,6 +1454,83 @@ final class AppModel {
     private func antigravityJumpTarget(for s: SessionState) -> AntigravityJumpTarget? {
         guard s.agent == .antigravity else { return nil }
         return antigravityIndex.jumpTarget(for: s)
+    }
+
+    @ObservationIgnored private var cursorSyncInFlight = false
+    @ObservationIgnored private var pendingCursorSyncKeys: Set<String> = []
+
+    /// Refreshes real conversation titles and context-window figures for Cursor sessions from
+    /// `state.vscdb` off the main thread (single-key lookup, coalesced, cached by DB + WAL stamp).
+    private func syncCursorMetadata(for keys: [String]) {
+        for key in keys where sessions[key]?.agent == .cursor {
+            pendingCursorSyncKeys.insert(key)
+        }
+        guard !cursorSyncInFlight, !pendingCursorSyncKeys.isEmpty else { return }
+        let batchKeys = Array(pendingCursorSyncKeys)
+        pendingCursorSyncKeys.removeAll(keepingCapacity: true)
+        let pairs: [(key: String, sessionId: String)] = batchKeys.compactMap { key in
+            guard let s = sessions[key], s.agent == .cursor else { return nil }
+            return (key, s.sessionId)
+        }
+        guard !pairs.isEmpty else { return }
+        cursorSyncInFlight = true
+        let index = cursorIndex
+        let home = Paths.home()
+        let ids = pairs.map(\.sessionId)
+        peekQueue.async { [weak self] in
+            let summaries = index.summaries(for: ids, home: home)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.cursorSyncInFlight = false
+                    var titleChanged = false
+                    for (key, sid) in pairs {
+                        guard let summary = summaries[sid], let s = self.sessions[key] else { continue }
+                        let newTitle = summary.title
+                        let titleNeedsUpdate = newTitle != nil && newTitle != s.peek?.title
+                        let newUsed = summary.contextTokensUsed.flatMap { $0 > 0 ? $0 : nil }
+                        let newLimit = summary.contextTokenLimit.flatMap { $0 > 0 ? $0 : nil }
+                        let usageNeedsUpdate: Bool = {
+                            guard let used = newUsed, let curUsage = s.usage else { return false }
+                            let effectiveLimit = newLimit ?? curUsage.contextWindow
+                            return curUsage.context != used || curUsage.contextWindow != effectiveLimit
+                        }()
+                        guard titleNeedsUpdate || usageNeedsUpdate else { continue }
+                        self.update(key, alert: false) { cur in
+                            guard var cur else { return nil }
+                            if let t = newTitle, t != cur.peek?.title {
+                                var peek = cur.peek ?? TranscriptPeek()
+                                peek.title = t
+                                cur.peek = peek
+                            }
+                            if let used = newUsed, var u = cur.usage {
+                                u.context = used
+                                if let l = newLimit { u.contextWindow = l }
+                                cur.usage = u
+                            }
+                            return cur
+                        }
+                        if titleNeedsUpdate { titleChanged = true }
+                    }
+                    if titleChanged { self.reconcileCursorMigrations() }
+                    if !self.pendingCursorSyncKeys.isEmpty { self.syncCursorMetadata(for: []) }
+                }
+            }
+        }
+    }
+
+    /// Silently retires live unpinned Cursor sessions superseded by a `move_agent_to_root`
+    /// workspace migration (which creates a new conversation ID for the same sidebar chat).
+    private func reconcileCursorMigrations() {
+        let superseded = CursorIndex.migratedPredecessors(among: Array(sessions.values), pinned: Set(settings.pinned))
+        for item in superseded {
+            update(item.oldId, alert: false) { s in
+                guard var s, s.dismissedAt == nil else { return nil }
+                s.dismissedAt = item.replacedAt
+                s.unreadSince = nil
+                return s
+            }
+        }
     }
 
     // MARK: User actions

@@ -21,15 +21,17 @@ public struct TranscriptPeek: Codable, Equatable, Sendable {
     static let textLimit = 600
 
     /// Reads the tail of the transcript. Returns nil when nothing useful was found.
-    public static func read(_ url: URL) -> TranscriptPeek? {
+    /// Pass `readTitles: false` for formats that do not carry Claude title events (e.g. Cursor JSONL)
+    /// to avoid scanning the head of long files.
+    public static func read(_ url: URL, readTitles: Bool = true) -> TranscriptPeek? {
         guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
         try? h.seek(toOffset: size > UInt64(tailBytes) ? size - UInt64(tailBytes) : 0)
         guard let data = try? h.readToEnd() else { return nil }
-        var peek = parse(data)
+        var peek = parse(data, readTitles: readTitles)
         // Titles are written early and not always repeated; look at the head of long files too.
-        if peek?.title == nil, size > UInt64(tailBytes) {
+        if readTitles, peek?.title == nil, size > UInt64(tailBytes) {
             try? h.seek(toOffset: 0)
             if let head = try? h.read(upToCount: tailBytes), let t = titles(head) {
                 peek = peek ?? TranscriptPeek()
@@ -54,13 +56,14 @@ public struct TranscriptPeek: Codable, Equatable, Sendable {
     }
 
     /// Scans JSONL lines newest first. The reply only counts if it came after the last prompt.
-    public static func parse(_ data: Data) -> TranscriptPeek? {
+    public static func parse(_ data: Data, readTitles: Bool = true) -> TranscriptPeek? {
         var peek = TranscriptPeek()
         var replyDone = false
         for line in data.split(separator: UInt8(ascii: "\n")).reversed() {
             guard let j = JSONValue.parse(Data(line)) else { continue }
             if j["isSidechain"]?.bool == true || j["isMeta"]?.bool == true { continue }
-            switch j["type"]?.string {
+            let isCursorLine = j["type"] == nil
+            switch j["type"]?.string ?? j["role"]?.string {
             case "system" where j["subtype"]?.string == "away_summary":
                 if peek.recap == nil { peek.recap = clip(j["content"]?.string) }
             case "assistant" where !replyDone && peek.lastReply == nil:
@@ -68,17 +71,53 @@ public struct TranscriptPeek: Codable, Equatable, Sendable {
             case "user" where peek.lastPrompt == nil:
                 // Tool results are user-role messages too; only typed text is a prompt. The
                 // interrupt marker and harness notices are user-role text the user did not type.
-                if let p = clip(text(of: j["message"]?["content"])), !p.hasPrefix("<"),
+                if let raw = text(of: j["message"]?["content"]),
+                   let unwrapped = isCursorLine ? unwrapUserQuery(raw) : raw,
+                   let p = clip(unwrapped), !p.hasPrefix("<"),
                    !p.hasPrefix("[Request interrupted by user"), !Normalizer.isInjectedPrompt(p) {
                     peek.lastPrompt = p
                     replyDone = true
                 }
             default: break
             }
-            if peek.lastPrompt != nil && peek.recap != nil { break }
+            if peek.lastPrompt != nil && (!readTitles || peek.recap != nil) { break }
         }
-        peek.title = titles(data)
+        if readTitles { peek.title = titles(data) }
         return peek == TranscriptPeek() ? nil : peek
+    }
+
+    /// Cursor wraps user prompts in `<timestamp>…</timestamp>\n<user_query>\n…\n</user_query>`.
+    /// Extracts the final balanced `<user_query>…</user_query>` block when present, ignoring
+    /// earlier `<user_query>` occurrences inside `<attached_files>` while keeping nested literal
+    /// mentions inside the prompt intact.
+    static func unwrapUserQuery(_ s: String) -> String? {
+        let open = "<user_query>", close = "</user_query>"
+        guard let end = s.range(of: close, options: .backwards) else { return s }
+        var depth = 1
+        var searchUpper = end.lowerBound
+        var matchedOpen: Range<String.Index>?
+        while searchUpper > s.startIndex {
+            let openHit = s.range(of: open, options: .backwards, range: s.startIndex..<searchUpper)
+            let closeHit = s.range(of: close, options: .backwards, range: s.startIndex..<searchUpper)
+            switch (openHit, closeHit) {
+            case let (o?, c?) where c.lowerBound > o.lowerBound:
+                depth += 1
+                searchUpper = c.lowerBound
+            case let (o?, _):
+                depth -= 1
+                if depth == 0 {
+                    matchedOpen = o
+                    searchUpper = s.startIndex
+                } else {
+                    searchUpper = o.lowerBound
+                }
+            default:
+                searchUpper = s.startIndex
+            }
+        }
+        guard let start = matchedOpen, start.upperBound <= end.lowerBound else { return s }
+        let inner = s[start.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return inner.isEmpty ? nil : inner
     }
 
     static func text(of content: JSONValue?) -> String? {

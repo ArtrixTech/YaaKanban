@@ -11,6 +11,10 @@ the update.
 
 - Settings › Alerts › Keep reviewed sessions now offers 2 days and 3 days options in addition to 4, 8, 12, and 24 hours (default stays 24 hours).
 
+### Fixed
+
+- Cursor: cards now show the conversation's real Cursor sidebar title (and context-window usage) from `state.vscdb`, silently retire stale predecessor cards left behind when `move_agent_to_root` moves a chat into a workspace root, ignore duplicate `~/.claude/settings.json` hook invocations fired by Cursor 3.25+, surface `AskQuestion` prompts as needs input and register `postToolUseFailure` (update the Cursor integration in Settings to add it), record per-turn token usage from `stop` hooks, and show reply previews from Cursor `.jsonl` transcripts.
+
 ## [0.2.9] - 2026-11-29
 
 ### Added

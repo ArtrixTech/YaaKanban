@@ -121,8 +121,14 @@ func runHook(agent: AgentKind, event: String) -> Never {
     let stdin = isatty(0) == 0
         ? UnixSocket.readAll(0, deadline: hookStarted + hookStdinBudget, limit: hookStdinLimit) : Data()
     let sendBy = hookStarted + hookBudget
+    let rawPayload = JSONValue.parse(stdin) ?? .object([:])
+    // Cursor 3.25+ also runs `~/.claude/settings.json` hooks alongside `~/.cursor/hooks.json`,
+    // stamping `cursor_version` on the payload. Drop the duplicate before trimming or touching the socket.
+    if Normalizer.isCursorSpoofedClaudeHook(agent: agent, payload: rawPayload) {
+        exit(0)
+    }
     // Trim large strings (Edit's originalFile, Write content) so the socket line stays small.
-    var payload = Wire.trim(JSONValue.parse(stdin) ?? .object([:]))
+    var payload = Wire.trim(rawPayload)
 
     var customId: String?
     var customFormat: CustomAgentProtocol?

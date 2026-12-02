@@ -308,6 +308,8 @@ public struct AgentEvent: Equatable, Sendable {
         /// Claude Code moved the conversation into a background job (`/bg`), which goes on as a
         /// session of its own; this one gets no Stop or SessionEnd.
         case parked(jobId: String)
+        /// Incremental token usage reported directly by a hook (e.g. Cursor's `stop` payload).
+        case usageDelta(input: Int, output: Int, cacheRead: Int, cacheWrite: Int)
     }
 
     public var agent: AgentKind
