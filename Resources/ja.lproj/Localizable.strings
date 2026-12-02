@@ -246,6 +246,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · GPL-3.0のオープンソース";
 "%lld h" = "%lld時間";
 "%lld h %lld min" = "%lld時間%lld分";
+"%lld d" = "%lld日";
 "%@ uninstalled." = "%@をアンインストールしました。";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "%@をインストールしました。これから始めるセッションが YaaKanban に報告されます。実行中のセッションは再起動してください。";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%1$@をインストールしました。%2$@での承認も必要です。手順は上記のとおりです。";

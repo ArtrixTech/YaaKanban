@@ -1185,6 +1185,27 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         s.reviewedAt = end.addingTimeInterval(-60)
         #expect(s.quietSince == end)
     }
+
+    @Test func retentionChoicesIncludeTwoAndThreeDays() {
+        #expect(Attention.retentionChoices == [240, 480, 720, 1440, 2880, 4320])
+        #expect(Attention.defaultRetentionMinutes == 1440)
+        for choice in Attention.retentionChoices {
+            #expect(Attention.snapRetention(choice) == choice)
+        }
+        #expect(Attention.snapRetention(2400) == 2880)
+        #expect(Attention.snapRetention(3700) == 4320)
+        #expect(Attention.snapRetention(10000) == 4320)
+
+        var s = fold([claude("UserPromptSubmit", ["prompt": .string("go")]), claude("Stop", at: 1)])
+        s.unreadSince = nil
+        let end = s.lastEventAt
+        for days in [2.0, 3.0] {
+            let linger = days * 86400
+            let peak = (Attention.staleAfter + linger) / 2
+            #expect(abs(Attention.staleness(s, linger: linger, now: end.addingTimeInterval(peak)) - 1) < 1e-9)
+            #expect(Attention.staleness(s, linger: linger, now: end.addingTimeInterval(linger)) == 0)
+        }
+    }
 }
 
 @Suite struct CodexBackground {

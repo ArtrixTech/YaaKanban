@@ -7,6 +7,10 @@ the update.
 
 ## [Unreleased]
 
+### Added
+
+- Settings › Alerts › Keep reviewed sessions now offers 2 days and 3 days options in addition to 4, 8, 12, and 24 hours (default stays 24 hours).
+
 ## [0.2.9] - 2026-11-29
 
 ### Added

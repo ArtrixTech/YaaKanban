@@ -1,8 +1,21 @@
 # Devlog
 
+## feat(settings): add 2d and 3d reviewed-session retention options
+
+`PENDING` | 2026-12-02
+
+- **Changes**:
+  - Added `Attention.retentionChoices` (`[240, 480, 720, 1440, 2880, 4320]`), `Attention.defaultRetentionMinutes` (`1440`), and `Attention.snapRetention(_:)` in `Sources/YaaCore/Models.swift`; wired `Preferences` (`Sources/YaaKanban/Preferences.swift`) to use them.
+  - Updated `SettingsView.duration(_:)` (`Sources/YaaKanban/SettingsPage.swift`) to format whole multi-day durations (`>= 2880` min) as `"%lld d"`, wrapped the retention row in `ViewThatFits(in: .horizontal)` with a narrow-window fallback, and tightened `Segmented` horizontal padding for 5+ items with `.lineLimit(1)` (`Sources/YaaKanban/DesignSystem.swift`).
+  - Added `"%lld d"` translations across all 9 `Resources/*.lproj/Localizable.strings`, added unit tests in `Tests/YaaCoreTests/ReducerTests.swift`, and updated `docs/spec.md` and `CHANGELOG.md`.
+- **Reason**: Users who want reviewed (`已验收`) cards to remain on the board across multi-day work stretches were capped at 24 hours.
+- **User feedback**: "新增允许自动清理已验收任务时间到2d 3d。现在最高24h。"
+- **Process**: Verified `make build` (0 new warnings), `make test` (via `zsh -m -c 'make test'` so `WaveRPCTests.shellAtPromptNeedsAShellInTheForeground` runs in its own foreground pgrp; 36 + 274 tests all passing), `make l10n` (524 keys / 0 problems across 9 locales), `make install` (signed by team `5KZD8GBF7G`), and inspected rendered `settings-alerts.png` via `yaak snapshot` confirming clean single-row alignment for all 6 options (`4 小时`–`3 天`).
+- **Result**: Reviewed-session auto-clear retention now supports 4h / 8h / 12h / 24h / 2d / 3d (defaulting to 24h) and local `~/Applications/YaaKanban.app` is rebuilt and running.
+
 ## chore(release): bump to 0.2.9
 
-`PENDING` | 2026-11-29
+`3982821` | 2026-11-29
 
 - **Changes**: Cut `## [0.2.9] - 2026-11-29` in `CHANGELOG.md` (polishing the Antigravity summary line), bumped `Resources/Info.plist` to `0.2.9` (build `13`), and backfilled commit hash `5874c7b` on the previous devlog entry.
 - **Reason**: Release v0.2.9 shipping Antigravity App/CLI/IDE support, new-agent hook detection reminders, the 2-column Agent integrations grid, and host-app jump liveness fixes.

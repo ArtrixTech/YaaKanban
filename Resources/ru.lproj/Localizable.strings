@@ -246,6 +246,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · Открытый код под GPL-3.0";
 "%lld h" = "%lld ч";
 "%lld h %lld min" = "%1$lld ч %2$lld мин";
+"%lld d" = "%lld д";
 "%@ uninstalled." = "%@: удалено.";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "%@: установлено. Сессии, запущенные с этого момента, будут видны в YaaKanban; уже запущенные перезапустите.";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%1$@: установлено. Осталось одобрить в %2$@; инструкции выше.";

@@ -246,6 +246,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · 以 GPL-3.0 开源发布";
 "%lld h" = "%lld 小时";
 "%lld h %lld min" = "%lld 小时 %lld 分";
+"%lld d" = "%lld 天";
 "%@ uninstalled." = "%@ 已卸载。";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "%@ 已安装。从现在起新开的会话会上报给 YaaKanban；正在运行的会话需要重启。";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%1$@ 已安装。还需要你在 %2$@ 里授权，步骤见上面。";

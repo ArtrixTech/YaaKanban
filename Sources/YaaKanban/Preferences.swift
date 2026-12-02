@@ -86,7 +86,7 @@ final class Preferences {
 
     init() {
         d.register(defaults: [
-            "stuckMinutes": 5.0, "approvalTimeout": 20.0, "idleVisibleMinutes": 1440.0,
+            "stuckMinutes": 5.0, "approvalTimeout": 20.0, "idleVisibleMinutes": Attention.defaultRetentionMinutes,
             "flashEnabled": true, "flashAfterSeconds": Attention.flashAfter,
             "reviewFlashEnabled": true, "reviewFlashMinutes": Attention.reviewFlashAfter / 60,
             "staleTintEnabled": true, "staleAfterMinutes": Attention.staleAfter / 60,
@@ -97,8 +97,7 @@ final class Preferences {
         stuckMinutes = d.double(forKey: "stuckMinutes")
         approvalTimeout = d.double(forKey: "approvalTimeout")
         // Older builds allowed any 30-minute step; snap a stored value to the nearest choice.
-        let stored = d.double(forKey: "idleVisibleMinutes")
-        idleVisibleMinutes = Self.retentionChoices.min { abs($0 - stored) < abs($1 - stored) }!
+        idleVisibleMinutes = Attention.snapRetention(d.double(forKey: "idleVisibleMinutes"))
         flashEnabled = d.bool(forKey: "flashEnabled")
         flashAfterSeconds = d.double(forKey: "flashAfterSeconds")
         reviewFlashEnabled = d.bool(forKey: "reviewFlashEnabled")
@@ -129,8 +128,8 @@ final class Preferences {
     }
 
     var stuckConfig: StuckConfig { StuckConfig(silence: stuckMinutes * 60, toolDuration: stuckMinutes * 60) }
-    /// How long reviewed sessions stay on the board, in minutes: 4, 8, 12 or 24 hours.
-    static let retentionChoices: [Double] = [240, 480, 720, 1440]
+    /// How long reviewed sessions stay on the board, in minutes: 4, 8, 12 or 24 hours, or 2 or 3 days.
+    static let retentionChoices = Attention.retentionChoices
     var idleVisibleSeconds: TimeInterval { idleVisibleMinutes * 60 }
     /// The days a week can start on: Monday, Sunday, Saturday.
     static let weekStarts = [2, 1, 7]

@@ -631,6 +631,15 @@ public enum Attention {
     public static let flashAfter: TimeInterval = 30
     /// A reviewed turn with nothing after it starts turning blue after this long.
     public static let staleAfter: TimeInterval = 10 * 60
+    /// Allowed reviewed-session retention choices, in minutes: 4, 8, 12 or 24 hours, or 2 or 3 days.
+    public static let retentionChoices: [Double] = [240, 480, 720, 1440, 2880, 4320]
+    /// Default reviewed-session retention, in minutes (24 hours).
+    public static let defaultRetentionMinutes: Double = 1440
+
+    /// Snaps a stored retention value (in minutes) to the nearest supported choice.
+    public static func snapRetention(_ minutes: Double) -> Double {
+        retentionChoices.min { abs($0 - minutes) < abs($1 - minutes) } ?? defaultRetentionMinutes
+    }
 
     /// Whether a session waiting on the user should flash: it has waited `after` since it
     /// started waiting, and the user has not clicked it since.
