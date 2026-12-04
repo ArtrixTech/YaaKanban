@@ -261,6 +261,7 @@ struct TerminalJumper {
         }
         if let appURL = Self.antigravityAppURL(for: s) {
             let isIDE = Self.antigravityBundleId(for: s) == Self.antigravityIDEBundleId
+            let launchGen = isIDE ? nil : AntigravityAdapter.reserveGeneration(conversationId: targetId, sideQuestionTitle: sideQuestionTitle)
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
             NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, _ in
@@ -268,7 +269,7 @@ struct TerminalJumper {
                 AntigravityAdapter(pid: app.processIdentifier, conversationId: targetId,
                                    conversationTitle: targetTitle, sideQuestionTitle: sideQuestionTitle,
                                    project: ctx.project, hasUnknownProject: ctx.hasUnknownProject,
-                                   windowProject: windowProject, attempts: 16).selectConversation()
+                                   windowProject: windowProject, attempts: 16).selectConversation(reservedGeneration: launchGen)
             }
             return .activated("Antigravity")
         }
@@ -1187,29 +1188,71 @@ struct AntigravityAdapter: Sendable {
     var windowProject: String? = nil
     var attempts: Int = 8
 
+    private struct JumpState {
+        var generation: UInt64 = 0
+        var inFlight = false
+        var activeTarget: (id: String, sideQuestion: String?)?
+    }
+
     /// Serializes AX jumps so rapid clicks cannot race on the same Antigravity picker dialog.
     private static let jumpQueue = DispatchQueue(label: "com.artrix.yaakanban.antigravity-jump", qos: .userInitiated)
-    private static let generation = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private static let state = OSAllocatedUnfairLock(initialState: JumpState())
 
-    private static func nextGeneration() -> UInt64 {
-        generation.withLock { g in
-            g &+= 1
-            return g
+    /// Claims a generation before an async app launch (`NSWorkspace.openApplication`) so a late
+    /// launch completion cannot supersede a newer click made while Antigravity was starting.
+    static func reserveGeneration(conversationId: String, sideQuestionTitle: String?) -> UInt64 {
+        let sq = sideQuestionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return state.withLock { s in
+            s.generation &+= 1
+            s.inFlight = false
+            s.activeTarget = (conversationId, sq)
+            return s.generation
+        }
+    }
+
+    private static func beginGeneration(conversationId: String, sideQuestionTitle: String?,
+                                        reserved: UInt64?) -> UInt64? {
+        state.withLock { s in
+            if let reserved {
+                guard s.generation == reserved else { return nil }
+                s.inFlight = true
+                return reserved
+            }
+            if s.inFlight, let cur = s.activeTarget,
+               cur.id == conversationId && cur.sideQuestion == sideQuestionTitle {
+                return nil
+            }
+            s.generation &+= 1
+            s.inFlight = true
+            s.activeTarget = (conversationId, sideQuestionTitle)
+            return s.generation
+        }
+    }
+
+    private static func finishGeneration(_ gen: UInt64) {
+        state.withLock { s in
+            if s.generation == gen {
+                s.inFlight = false
+                s.activeTarget = nil
+            }
         }
     }
 
     private static func isCurrent(_ gen: UInt64) -> Bool {
-        generation.withLock { $0 == gen }
+        state.withLock { $0.generation == gen }
     }
 
-    func selectConversation() {
+    func selectConversation(reservedGeneration: UInt64? = nil) {
         let pid = pid, id = conversationId, title = conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let sqTitle = sideQuestionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let project = project, hasUnknownProject = hasUnknownProject
         let fallbackProject = windowProject ?? project
         let maxAttempts = attempts
-        let gen = Self.nextGeneration()
+        guard let gen = Self.beginGeneration(conversationId: id, sideQuestionTitle: sqTitle, reserved: reservedGeneration) else {
+            return
+        }
         Self.jumpQueue.async {
+            defer { Self.finishGeneration(gen) }
             guard Self.isCurrent(gen) else { return }
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -1219,7 +1262,8 @@ struct AntigravityAdapter: Sendable {
             if let w = initialWindows.first(where: { Self.windowShowsConversation($0, id: id, title: title) }) {
                 Self.raise(w, in: app)
                 if let sqTitle, !sqTitle.isEmpty {
-                    Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: true)
+                    Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title,
+                                               sideQuestionTitle: sqTitle, alreadyOnHost: true, generation: gen)
                 }
                 return
             }
@@ -1233,13 +1277,17 @@ struct AntigravityAdapter: Sendable {
                 let windows = Self.realWindows(of: app)
                 var sawConvoLinks = false
                 for w in windows {
+                    guard Self.isCurrent(gen) else { return }
                     if let link = Self.findConversationLink(in: w, id: id, sawConversationLinks: &sawConvoLinks) {
+                        guard Self.isCurrent(gen) else { return }
                         Self.raise(w, in: app)
                         AXUIElementPerformAction(link, "AXScrollToVisible" as CFString)
                         usleep(30_000)
+                        guard Self.isCurrent(gen) else { return }
                         if AXUIElementPerformAction(link, kAXPressAction as CFString) == .success {
                             if let sqTitle, !sqTitle.isEmpty {
-                                Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: false)
+                                Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title,
+                                                           sideQuestionTitle: sqTitle, alreadyOnHost: false, generation: gen)
                             }
                             return
                         }
@@ -1259,7 +1307,8 @@ struct AntigravityAdapter: Sendable {
                                           project: project, hasUnknownProject: hasUnknownProject,
                                           windowProject: fallbackProject, generation: gen) {
                 if let sqTitle, !sqTitle.isEmpty {
-                    Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: false)
+                    Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title,
+                                               sideQuestionTitle: sqTitle, alreadyOnHost: false, generation: gen)
                 }
                 return
             }
@@ -1369,36 +1418,50 @@ struct AntigravityAdapter: Sendable {
         }
 
         var isPicker: Bool { pickerPair != nil }
+        var isNone: Bool {
+            if case .none = self { return true }
+            return false
+        }
     }
 
     /// Uses Antigravity's conversation picker when a conversation is not mounted in the virtualized
     /// sidebar DOM. Opens via the Hub's `"Search Conversations"` `AXButton` first (pure AX, avoiding
     /// `CGEvent` keyboard focus / IME / guest-browser pitfalls, with `⌘K` as secondary fallback),
-    /// locates the `AXApplicationDialog` directly in the Hub `AXWebArea` via shallow BFS (so
-    /// `kAXFocusedUIElement` staying on the toolbar button does not hide the open picker), leaves
-    /// unrelated Hub modals (Settings, Delete, Rename) untouched, and prefixes `conversations:` so
-    /// both Unified Search and prefix-colliding titles stay scoped to Conversations.
+    /// locates the `AXApplicationDialog` directly in the Hub `AXWebArea` via short-circuiting BFS
+    /// (so `kAXFocusedUIElement` staying on the toolbar button does not hide the open picker),
+    /// leaves unrelated Hub modals (Settings, Delete, Rename) untouched, and prefixes `conversations:`
+    /// so both Unified Search and prefix-colliding titles stay scoped to Conversations.
     private static func openViaPicker(app: AXUIElement, pid: pid_t, conversationId: String,
                                       title: String, project: String?, hasUnknownProject: Bool,
                                       windowProject: String?, generation: UInt64) -> AXUIElement? {
         let windows = realWindows(of: app)
         guard !windows.isEmpty else { return nil }
 
-        // Reuse a window that already has the picker open, else prefer the target project's window.
-        let window = windows.first { hubDialogState(in: $0, app: app).isPicker }
+        // Prefer windows hosting a Hub WebArea (skipping DevTools / non-Hub windows), evaluating
+        // each window's dialog state once: reuse an already-open picker, else pick a free Hub
+        // window (preferring the target project), and bail if every Hub window has another modal.
+        let hubWindows = windows.filter { !prioritizedHubWebAreas(in: $0).isEmpty }
+        let candidates = hubWindows.isEmpty ? windows : hubWindows
+        let scanned = candidates.map { (window: $0, state: hubDialogState(in: $0, app: app, generation: generation)) }
+        guard isCurrent(generation) else { return nil }
+
+        let chosen = scanned.first(where: { $0.state.isPicker })
             ?? windowProject.flatMap { p in
-                windows.first { (attr($0, kAXTitleAttribute) as? String)?.localizedCaseInsensitiveContains(p) == true }
+                scanned.first { $0.state.isNone && (attr($0.window, kAXTitleAttribute) as? String)?.localizedCaseInsensitiveContains(p) == true }
             }
-            ?? windows[0]
+            ?? scanned.first(where: { $0.state.isNone })
+        guard let (window, initialState) = chosen else {
+            // Every Hub window currently has an unrelated modal (Settings, Delete, Rename): leave it alone.
+            return nil
+        }
         raise(window, in: app)
 
         var openedHere = false
         var picker: (dialog: AXUIElement, field: AXUIElement)?
-        switch hubDialogState(in: window, app: app) {
+        switch initialState {
         case .picker(let dialog, let field):
             picker = (dialog, field)
         case .otherModal:
-            // Unrelated Hub modal (Settings, Delete confirmation, Rename): leave it alone.
             return nil
         case .none:
             // Primary: press the Hub toolbar's "Search Conversations" button directly via AX.
@@ -1407,22 +1470,35 @@ struct AntigravityAdapter: Sendable {
                 openedHere = true
                 picker = waitForHubPicker(in: window, app: app, attempts: 14, generation: generation)
             }
-            // Fallback: ⌘K only if the toolbar button wasn't found or failed to open the picker.
-            if picker == nil, isCurrent(generation) {
+            // Fallback: ⌘K only if the toolbar button wasn't found or didn't open the picker.
+            if picker == nil {
+                guard isCurrent(generation) else {
+                    if openedHere { closePickerIfOpen(in: window, app: app, pid: pid) }
+                    return nil
+                }
                 var front = isFrontmost(app)
                 if !front {
                     for _ in 0..<10 {
-                        guard isCurrent(generation) else { return nil }
+                        guard isCurrent(generation) else {
+                            if openedHere { closePickerIfOpen(in: window, app: app, pid: pid) }
+                            return nil
+                        }
                         usleep(40_000)
                         if isFrontmost(app) { front = true; break }
                     }
                 }
-                if front,
-                   case .none = hubDialogState(in: window, app: app),
-                   !isFocusedInGuestWebArea(of: app, in: window) {
-                    postKey(0x28, flags: .maskCommand, to: pid)
-                    openedHere = true
-                    picker = waitForHubPicker(in: window, app: app, attempts: 10, generation: generation)
+                // Re-check before posting ⌘K: if the button press finished mounting late, adopt it.
+                switch hubDialogState(in: window, app: app, generation: generation) {
+                case .picker(let dialog, let field):
+                    picker = (dialog, field)
+                case .otherModal:
+                    return nil
+                case .none:
+                    if front, !isFocusedInGuestWebArea(of: app, in: window) {
+                        postKey(0x28, flags: .maskCommand, to: pid)
+                        openedHere = true
+                        picker = waitForHubPicker(in: window, app: app, attempts: 10, generation: generation)
+                    }
                 }
             }
         }
@@ -1447,6 +1523,7 @@ struct AntigravityAdapter: Sendable {
         }
 
         // Wait for search results (FTS / Redux cache) and activate the matching row inside the dialog.
+        var activationAttempts = 0
         for attempt in 0..<14 {
             usleep(80_000)
             guard isCurrent(generation) else {
@@ -1464,10 +1541,16 @@ struct AntigravityAdapter: Sendable {
                 hasUnknownProject: hasUnknownProject,
                 allowFallback: attempt >= 4
             ) {
+                activationAttempts += 1
                 let match = rows[idx]
                 if pressElementOrAncestor(match, within: dialog) {
-                    if waitForPickerActivation(app: app, window: window, conversationId: conversationId, title: title) {
+                    if waitForPickerActivation(app: app, window: window, conversationId: conversationId,
+                                               title: title, generation: generation) {
                         return window
+                    }
+                    guard isCurrent(generation) else {
+                        if openedHere { closePickerIfOpen(in: window, app: app, pid: pid) }
+                        return nil
                     }
                     // If AXPress only highlighted the row (`aria-activedescendant`), confirm with Return.
                     if isFrontmost(app),
@@ -1481,11 +1564,13 @@ struct AntigravityAdapter: Sendable {
                            hasUnknownProject: hasUnknownProject
                        ) != nil) {
                         postKey(0x24, flags: [], to: pid)
-                        if waitForPickerActivation(app: app, window: window, conversationId: conversationId, title: title) {
+                        if waitForPickerActivation(app: app, window: window, conversationId: conversationId,
+                                                   title: title, generation: generation) {
                             return window
                         }
                     }
                 }
+                if activationAttempts >= 2 { break }
             }
         }
         // Leave Antigravity clean only if we opened the picker and it is still open.
@@ -1498,10 +1583,12 @@ struct AntigravityAdapter: Sendable {
     /// Activates the `/btw` side-question tab (`agy-aux-tab`) inside the host conversation's right
     /// side panel. Expands a collapsed side panel (`Toggle Side Panel`, `AXExpanded == false`) when
     /// needed, and collapses it back if no matching tab exists there.
-    private static func selectSideQuestionTab(in window: AXUIElement, conversationId: String, hostTitle: String?, sideQuestionTitle: String, alreadyOnHost: Bool) {
+    private static func selectSideQuestionTab(in window: AXUIElement, conversationId: String, hostTitle: String?,
+                                              sideQuestionTitle: String, alreadyOnHost: Bool, generation: UInt64) {
         if !alreadyOnHost {
             var navigated = false
             for _ in 0..<10 {
+                guard isCurrent(generation) else { return }
                 usleep(80_000)
                 if windowShowsConversation(window, id: conversationId, title: hostTitle) { navigated = true; break }
             }
@@ -1511,13 +1598,16 @@ struct AntigravityAdapter: Sendable {
         let needle = sideQuestionTitle.lowercased()
         var didExpand = false
         for attempt in 0..<6 {
+            guard isCurrent(generation) else { return }
             if attempt > 0 { usleep(100_000) }
+            guard isCurrent(generation) else { return }
             var found: (button: AXUIElement, active: Bool)?
             var toggleButton: AXUIElement?
             var visited = 0
             scanAuxPane(in: window, titleLower: needle, depth: 0, visited: &visited, found: &found, toggleButton: &toggleButton)
 
             if let found {
+                guard isCurrent(generation) else { return }
                 if !found.active {
                     AXUIElementPerformAction(found.button, kAXPressAction as CFString)
                 }
@@ -1526,6 +1616,7 @@ struct AntigravityAdapter: Sendable {
             if !didExpand, attempt >= (alreadyOnHost ? 0 : 1), let toggle = toggleButton,
                (attr(toggle, kAXEnabledAttribute) as? Bool) != false,
                (attr(toggle, "AXExpanded") as? Bool) == false {
+                guard isCurrent(generation) else { return }
                 if AXUIElementPerformAction(toggle, kAXPressAction as CFString) == .success {
                     didExpand = true
                 }
@@ -1534,7 +1625,7 @@ struct AntigravityAdapter: Sendable {
 
         // If we expanded a collapsed side panel and still found no matching tab (e.g. tab was closed),
         // restore the collapsed state cleanly.
-        if didExpand {
+        if didExpand, isCurrent(generation) {
             var unused: (button: AXUIElement, active: Bool)?
             var toggleButton: AXUIElement?
             var visited = 0
@@ -1629,6 +1720,7 @@ struct AntigravityAdapter: Sendable {
     private static func isFocusedInGuestWebArea(of app: AXUIElement, in window: AXUIElement) -> Bool {
         guard let focused = focusedElement(of: app),
               let area = enclosingWebArea(of: focused) else { return false }
+        if !isLocalOrigin(area) { return true }
         if hubTitleMatch(area) { return false }
         return !prioritizedHubWebAreas(in: window).contains { CFEqual($0, area) }
     }
@@ -1647,13 +1739,22 @@ struct AntigravityAdapter: Sendable {
         return nil
     }
 
+    private static let bfsPrunedRoles: Set<String> = [
+        kAXStaticTextRole as String, kAXImageRole as String,
+        kAXTextFieldRole as String, kAXTextAreaRole as String,
+        kAXButtonRole as String, "AXLink", "AXHeading", "AXToolbar",
+        kAXCheckBoxRole as String, kAXMenuItemRole as String,
+        "AXTable", "AXList", "AXWebArea",
+    ]
+
     /// Inspects open dialogs inside `window`'s Hub `AXWebArea`(s), distinguishing Antigravity's
     /// conversation picker from unrelated Hub modals (Settings, Delete, Rename) and ignoring
     /// embedded guest browser pages (including `localhost` dev servers).
     /// Checks `kAXFocusedUIElement` first (O(1) when focus is inside the dialog), then runs a
-    /// shallow BFS from the Hub `AXWebArea` so modals opened via `"Search Conversations"` `AXPress`
-    /// (which leaves focus on the toolbar button) are found in ~20 nodes even on huge transcripts.
-    private static func hubDialogState(in window: AXUIElement, app: AXUIElement) -> HubDialogState {
+    /// short-circuiting shallow BFS from the Hub `AXWebArea` so modals opened via
+    /// `"Search Conversations"` `AXPress` (which leaves focus on the toolbar button) are found
+    /// immediately (~20 nodes) without scanning long transcripts.
+    private static func hubDialogState(in window: AXUIElement, app: AXUIElement, generation: UInt64? = nil) -> HubDialogState {
         let hubAreas = prioritizedHubWebAreas(in: window)
         guard !hubAreas.isEmpty else { return .none }
 
@@ -1666,15 +1767,14 @@ struct AntigravityAdapter: Sendable {
 
         var sawOtherModal = false
         for area in hubAreas {
-            for dialog in findDialogsBFS(in: area) {
-                switch classifyHubDialog(dialog) {
-                case .picker(let d, let field):
-                    return .picker(dialog: d, field: field)
-                case .otherModal:
-                    sawOtherModal = true
-                case .none:
-                    break
-                }
+            if let generation, !isCurrent(generation) { return .none }
+            switch scanHubDialogsBFS(in: area, generation: generation) {
+            case .picker(let d, let field):
+                return .picker(dialog: d, field: field)
+            case .otherModal:
+                sawOtherModal = true
+            case .none:
+                break
             }
         }
         return sawOtherModal ? .otherModal : .none
@@ -1689,12 +1789,13 @@ struct AntigravityAdapter: Sendable {
         return .otherModal
     }
 
-    private static func findDialogsBFS(in area: AXUIElement) -> [AXUIElement] {
-        var dialogs: [AXUIElement] = []
+    private static func scanHubDialogsBFS(in area: AXUIElement, generation: UInt64?) -> HubDialogState {
+        var sawOtherModal = false
         var queue: [(AXUIElement, Int)] = [(area, 0)]
         var head = 0
         var visited = 0
-        while head < queue.count, visited < 1_500 {
+        while head < queue.count, visited < 600 {
+            if let generation, (visited & 0x1F) == 0, !isCurrent(generation) { return .none }
             let (cur, depth) = queue[head]
             head += 1
             visited += 1
@@ -1702,22 +1803,21 @@ struct AntigravityAdapter: Sendable {
                 let role = attr(cur, kAXRoleAttribute) as? String
                 let subrole = attr(cur, kAXSubroleAttribute) as? String
                 if subrole == "AXApplicationDialog" || role == "AXDialog" || role == "AXSheet" {
-                    dialogs.append(cur)
+                    if case .picker(let d, let field) = classifyHubDialog(cur) {
+                        return .picker(dialog: d, field: field)
+                    }
+                    sawOtherModal = true
                     continue
                 }
-                if role == "AXWebArea" || role == "AXList" || (role.map(leafRoles.contains) ?? false) {
-                    continue
-                }
-                if (attr(cur, kAXDescriptionAttribute) as? String) == "Sidebar" {
-                    continue
-                }
+                if let role, bfsPrunedRoles.contains(role) { continue }
+                if (attr(cur, kAXDescriptionAttribute) as? String) == "Sidebar" { continue }
             }
-            guard depth < 10 else { continue }
+            guard depth < 8 else { continue }
             for child in children(cur) {
                 queue.append((child, depth + 1))
             }
         }
-        return dialogs
+        return sawOtherModal ? .otherModal : .none
     }
 
     private static func isConversationPicker(dialog: AXUIElement, field: AXUIElement) -> Bool {
@@ -1753,29 +1853,41 @@ struct AntigravityAdapter: Sendable {
         for _ in 0..<attempts {
             guard isCurrent(generation) else { return nil }
             usleep(50_000)
-            if let pair = hubDialogState(in: window, app: app).pickerPair { return pair }
+            if let pair = hubDialogState(in: window, app: app, generation: generation).pickerPair { return pair }
         }
         return nil
     }
 
     private static func waitForPickerActivation(app: AXUIElement, window: AXUIElement,
-                                                conversationId: String, title: String) -> Bool {
+                                                conversationId: String, title: String,
+                                                generation: UInt64) -> Bool {
         var closedPolls = 0
         for _ in 0..<8 {
+            guard isCurrent(generation) else { return false }
             usleep(50_000)
             if windowShowsConversation(window, id: conversationId, title: title) { return true }
-            if !hubDialogState(in: window, app: app).isPicker {
+            if hubDialogState(in: window, app: app, generation: generation).isPicker {
+                closedPolls = 0
+            } else {
                 closedPolls += 1
                 if closedPolls >= 3 { return true }
             }
         }
-        return closedPolls > 0
+        return false
     }
 
+    /// Closes a picker we opened, only when Antigravity is frontmost, waiting briefly for focus and
+    /// dismissal so a subsequent queued jump on `jumpQueue` cannot race against an async Escape.
     private static func closePickerIfOpen(in window: AXUIElement, app: AXUIElement, pid: pid_t) {
         guard case .picker(_, let field) = hubDialogState(in: window, app: app) else { return }
+        guard isFrontmost(app) else { return }
         AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(30_000)
         postKey(0x35, flags: [], to: pid)
+        for _ in 0..<4 {
+            usleep(40_000)
+            if !hubDialogState(in: window, app: app).isPicker { return }
+        }
     }
 
     /// Finds the search input inside Antigravity's picker dialog (`AXComboBox` with non-empty
@@ -1797,14 +1909,16 @@ struct AntigravityAdapter: Sendable {
         return nil
     }
 
-    /// Returns Hub `AXWebArea`s in `w`, preferring title-matched Antigravity Hub areas over
-    /// generic localhost fallback areas so embedded browser dev servers cannot masquerade as the Hub.
+    /// Returns Hub `AXWebArea`s in `w`, preferring local-origin Antigravity Hub areas over generic
+    /// localhost fallback areas so embedded guest webpages and local dev servers cannot masquerade
+    /// as the Hub.
     private static func prioritizedHubWebAreas(in w: AXUIElement) -> [AXUIElement] {
         var webAreas: [AXUIElement] = []
         collectWebAreas(in: w, depth: 0, out: &webAreas)
         let titleMatched = webAreas.reversed().filter(hubTitleMatch)
         if !titleMatched.isEmpty { return titleMatched }
-        return webAreas.reversed().filter(isHubWebArea)
+        let localAreas = webAreas.reversed().filter(isLocalLoopbackURL)
+        return localAreas.sorted { hubURLPriority($0) > hubURLPriority($1) }
     }
 
     private static func findHubSearchButton(in w: AXUIElement) -> AXUIElement? {
@@ -1817,18 +1931,30 @@ struct AntigravityAdapter: Sendable {
         return nil
     }
 
-    private static func hubTitleMatch(_ area: AXUIElement) -> Bool {
-        guard let title = attr(area, kAXTitleAttribute) as? String else { return false }
-        return title == "Antigravity" || title.hasSuffix(" - Antigravity")
-    }
-
-    private static func isHubWebArea(_ area: AXUIElement) -> Bool {
-        if hubTitleMatch(area) { return true }
-        if let raw = linkURL(area), let u = URL(string: raw),
-           u.host == "127.0.0.1" || u.host == "localhost" {
+    private static func isLocalOrigin(_ area: AXUIElement) -> Bool {
+        guard let raw = linkURL(area)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return true
         }
-        return false
+        guard let u = URL(string: raw), let host = u.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    private static func isLocalLoopbackURL(_ area: AXUIElement) -> Bool {
+        guard let raw = linkURL(area), let u = URL(string: raw), let host = u.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    private static func hubURLPriority(_ area: AXUIElement) -> Int {
+        guard let raw = linkURL(area), let u = URL(string: raw) else { return 0 }
+        var score = 0
+        if SessionState.antigravityConversationId(fromURL: raw) != nil { score += 4 }
+        if u.scheme?.lowercased() == "https" && u.host == "127.0.0.1" { score += 2 }
+        return score
+    }
+
+    private static func hubTitleMatch(_ area: AXUIElement) -> Bool {
+        guard isLocalOrigin(area), let title = attr(area, kAXTitleAttribute) as? String else { return false }
+        return title == "Antigravity" || title.hasSuffix(" - Antigravity")
     }
 
     private static func findButton(in e: AXUIElement, description: String, depth: Int, visited: inout Int) -> AXUIElement? {

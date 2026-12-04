@@ -3319,6 +3319,98 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         for age in ["now", "just now", "yesterday", "45s", "2m", "4h", "1d", "3w", "2mo", "1y", "5m ago", "Oct 25", "Nov 29, 2026", "2026-11-29"] {
             #expect(AntigravityPickerMatch.score(rowText: "Test Thread \(age)", title: "Test Thread", project: nil) == 4)
         }
+
+        // 8. Real live regression: CJK + alphanumeric title hidden behind "Show N More" in a project,
+        //    including unselected highlight-split CJK spans when `rowText` is absent.
+        #expect(AntigravityPickerMatch.score(
+            rowText: "3D全场景融合优化方案 LY-Analysis 1d",
+            childTexts: ["3D全场景融合优化方案", "LY-Analysis", "1d"],
+            title: "3D全场景融合优化方案",
+            project: "LY-Analysis"
+        ) == 4)
+        #expect(AntigravityPickerMatch.score(
+            rowText: nil,
+            childTexts: ["3D", "全场景", "融合优化方案", "LY-Analysis", "1d"],
+            title: "3D全场景融合优化方案",
+            project: "LY-Analysis"
+        ) == 4)
+        // Outside-of-project must never swallow a project badge into a concatenated title.
+        #expect(AntigravityPickerMatch.score(
+            rowText: nil,
+            childTexts: ["A", "B", "1h"],
+            title: "AB",
+            project: nil
+        ) == nil)
+        #expect(AntigravityPickerMatch.query(forTitle: "  3D全场景融合优化方案\n") == "conversations:3D全场景融合优化方案")
+        #expect(AntigravityPickerMatch.query(forTitle: "Line 1\n  Line\t2 ") == "conversations:Line 1 Line 2")
+    }
+
+    @Test func antigravityWindowMatchPrefersHubURLOverTitle() {
+        let targetId = "48f78fc6-4ae6-4dce-8a75-df3dcd1df5d3"
+        let otherId = "6fcca053-384b-4c95-a001-7249641ffc71"
+
+        // Authoritative Hub URL matches even when the title is missing or renamed.
+        #expect(AntigravityWindowMatch.showsConversation(
+            windowTitle: "Some Other Title - LY-Analysis",
+            hubURLs: ["https://127.0.0.1:49173/c/\(targetId)?project=df50b2f6-f2f7-4fe8-a904-78f0f20008c9"],
+            conversationId: targetId,
+            conversationTitle: nil
+        ))
+
+        // Different Hub URL rejects even when another conversation shares the exact same title.
+        #expect(!AntigravityWindowMatch.showsConversation(
+            windowTitle: "Weekly Review - Alpha - Antigravity",
+            hubURLs: ["https://127.0.0.1:49173/c/\(otherId)?project=alpha"],
+            conversationId: targetId,
+            conversationTitle: "Weekly Review"
+        ))
+
+        // Non-conversation Hub routes (Home `/`, `/settings`) reject even if a thread shares that title.
+        #expect(!AntigravityWindowMatch.showsConversation(
+            windowTitle: "Antigravity",
+            hubURLs: ["https://127.0.0.1:49173/"],
+            conversationId: targetId,
+            conversationTitle: "Antigravity"
+        ))
+        #expect(!AntigravityWindowMatch.showsConversation(
+            windowTitle: "Settings - Antigravity",
+            hubURLs: ["https://127.0.0.1:49173/settings"],
+            conversationId: targetId,
+            conversationTitle: "Settings"
+        ))
+
+        // Falls back to window title (including whitespace normalization and macOS "..." truncation)
+        // only when no Hub URL is exposed yet (e.g. cold AX).
+        #expect(AntigravityWindowMatch.showsConversation(
+            windowTitle: "3D全场景融合优化方案 - LY-Analysis - Antigravity",
+            hubURLs: [],
+            conversationId: targetId,
+            conversationTitle: "3D全场景融合优化方案"
+        ))
+        #expect(AntigravityWindowMatch.showsConversation(
+            windowTitle: "Line 1 Line 2 - LY-Analysis - Antigravity",
+            hubURLs: [],
+            conversationId: targetId,
+            conversationTitle: "Line 1\nLine 2"
+        ))
+        #expect(AntigravityWindowMatch.showsConversation(
+            windowTitle: "Garmin R10接入球速采集页 - LY-An...",
+            hubURLs: [],
+            conversationId: targetId,
+            conversationTitle: "Garmin R10接入球速采集页"
+        ))
+        #expect(!AntigravityWindowMatch.showsConversation(
+            windowTitle: "Antigravity",
+            hubURLs: [],
+            conversationId: targetId,
+            conversationTitle: "Antigravity"
+        ))
+        #expect(!AntigravityWindowMatch.showsConversation(
+            windowTitle: "Garmin R10接入球速采集页 - LY-An...",
+            hubURLs: [],
+            conversationId: targetId,
+            conversationTitle: "3D全场景融合优化方案"
+        ))
     }
 
     @Test func desktopAppLivenessFollowsHostAppNotStalePid() {

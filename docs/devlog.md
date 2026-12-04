@@ -1,8 +1,26 @@
 # Devlog
 
-## fix(deepseek): focus the browser connected to dsh web instead of Terminal
+## fix(antigravity): open and locate offscreen conversation picker via Hub AX instead of focus-only ⌘K
 
 `PENDING` | 2026-12-05
+
+- **Changes**:
+  - Added `AntigravityWindowMatch` (`showsConversation(windowTitle:hubURLs:conversationId:conversationTitle:)` and whitespace-normalized `showsTitle(_:title:)`) and `AntigravityPickerMatch.query(forTitle:)` in `Sources/YaaCore/AntigravityIndex.swift`, plus unselected highlight-split CJK span matching in `AntigravityPickerMatch.score` (restricted to known-project targets so outside-of-project titles cannot swallow project badges).
+  - Reworked `AntigravityAdapter` in `Sources/YaaKanban/TerminalJumper.swift`:
+    - Open the conversation picker via the Hub toolbar's `"Search Conversations"` `AXButton` first (pure AX, avoiding `CGEvent.postToPid` `⌘K` drops and IME/focus/guest-browser pitfalls), keeping `⌘K` as a secondary fallback (while adopting any late-mounting picker before posting `⌘K`).
+    - Locate the open picker dialog directly in local-origin Hub `AXWebArea`s via short-circuiting shallow BFS (`scanHubDialogsBFS`, depth ≤ 8, non-container role pruning) instead of only traversing `ancestorDialog(of: kAXFocusedUIElement)`, while leaving unrelated Hub modals (Settings, Delete, Rename) untouched and excluding remote webpages / generic localhost dev servers (`isLocalOrigin`, `hubTitleMatch`, `prioritizedHubWebAreas`).
+    - Raised `enclosingWebArea` depth cap from `24` to `64` (live Antigravity `Message input` sits at depth 26) and `ancestorDialog` from `10` to `16`.
+    - Prefer authoritative Hub `/c/<id>` URLs over truncated window titles for both the fast path (`windowShowsConversation`) and `waitForPickerActivation` (requiring 3 consecutive closed polls or exact Hub URL match, capped at 2 activation attempts).
+    - Serialized Antigravity jumps on a dedicated `jumpQueue` with generation tracking (`reserveGeneration` / `beginGeneration` / `finishGeneration`): deduplicates rapid double-clicks on the same target, supersedes stale clicks (including slow `openApplication` launch callbacks and `selectSideQuestionTab`), and waits synchronously for `Escape` dismissal in `closePickerIfOpen` when frontmost so a superseded jump cannot close the next click's picker.
+  - Added regression tests (`antigravityWindowMatchPrefersHubURLOverTitle`, CJK highlight-split & query cases) in `Tests/YaaCoreTests/ReducerTests.swift`; updated `CHANGELOG.md`.
+- **Reason**: Clicking an Antigravity conversation hidden behind `"Show N More"` in the sidebar (e.g. `48f78fc6-4ae6-4dce-8a75-df3dcd1df5d3`, `"3D全场景融合优化方案"`, #10 in `LY-Analysis`) fell back to `openViaPicker` and failed 100% of the time: `postKey(0x28, .maskCommand)` (`⌘K`) did not open the picker (`dialogs=0`), and falling back to `AXPress` on `"Search Conversations"` DID open the `AXApplicationDialog` at depth 3 under the Hub `AXWebArea` but kept `kAXFocusedUIElement` on the toolbar `AXButton` outside the dialog, so `focusedPicker(of: app)` always returned `nil` and exited without even closing the dialog.
+- **User feedback**: Screenshot of `3D 全场景融合优...` (`LY-Analysis`, `已验收`) with message "这个对话点不开".
+- **Process**: Verified live `history.sqlite` focus history (5 clicks on `48f78fc6`, 2 on `4375bc96`, both collapsed behind `"Show 14 More"` while mounted links jumped cleanly) and live Antigravity 2.36.0 AX probes (confirming `⌘K` `dialogs=0`, `"Search Conversations"` `AXPress` opening dialog at depth 3 with `focused=AXButton`, and pure-AX button → BFS dialog → `AXSetValue("conversations:3D全场景融合优化方案")` → `AXPress(row)` navigating directly to `/c/48f78fc6-4ae6-4dce-8a75-df3dcd1df5d3` in ~350 ms even while another app was frontmost). Ran an independent adversarial review subagent (`56a5eabf`), catching 2 critical (`Escape` race on supersession / non-frontmost drop, non-short-circuiting 1,500-node BFS + redundant scans), 5 medium (`closedPolls > 0` false positive + 14× retry storm, un-gated `selectSideQuestionTab`, remote `" - Antigravity"` guest-page hijacking, non-`/c/` Home/Settings false matches, late-opening picker discarded before `⌘K`), and 3 low issues — all resolved and unit-tested. Verified `make build`, `make test` (290 tests / 47 suites passing), `make l10n` (525 keys / 0 problems across 9 locales), and `make install`.
+- **Result**: Local `~/Applications/YaaKanban.app` rebuilt, signed, and installed; clicking offscreen/collapsed Antigravity conversations now jumps cleanly via the Hub Search Conversations picker.
+
+## fix(deepseek): focus the browser connected to dsh web instead of Terminal
+
+`61da8cd` | 2026-12-05
 
 - **Changes**:
   - Added pure-`libproc` TCP socket discovery helpers in `Sources/YaaCore/ProcessUtil.swift` (`path(of:)`, `arguments(of:)`, `tcpSockets(of:)`, `listeningLocalPorts(of:)`, `tcpPeerPids(connectedToServerPid:ports:)`, `findListeningDshWeb()`) to discover `dsh web`'s local listening port and pinpoint whichever browser currently holds an `ESTABLISHED` connection to it (Dia, Chrome, Arc, Safari/`WebKit.Networking`, Firefox, Zen, Brave, Edge, Vivaldi, Comet, PWAs, or any other browser) without requiring Automation/Accessibility permissions or `runtime.json`.

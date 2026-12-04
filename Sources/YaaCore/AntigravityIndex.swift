@@ -104,6 +104,13 @@ public enum AntigravityPickerMatch {
         return (nil, false)
     }
 
+    /// Builds the scoped picker query for `title`, collapsing whitespace so single-line
+    /// `AXComboBox` input stays intact and matches `normalize`.
+    public static func query(forTitle title: String) -> String {
+        let cleaned = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return "conversations:\(cleaned)"
+    }
+
     /// Scores how well a picker row matches `title`:
     /// - 4: exact title + exact project/outside match (including worktree/archived action buttons)
     /// - 3: exact title match (e.g. project + FTS snippet, or picker omitted project badge)
@@ -117,11 +124,32 @@ public enum AntigravityPickerMatch {
         let proj = project.map(normalize).flatMap { $0.isEmpty ? nil : $0 }
         let hasProj = proj != nil
         let cleanedChildren = childTexts.map(normalize).filter { !$0.isEmpty }
+        let hasRowText = rowText.map(normalize).map { !$0.isEmpty } ?? false
 
         if !cleanedChildren.isEmpty {
             let first = cleanedChildren[0]
-            if first == needle {
-                var meta = Array(cleanedChildren.dropFirst())
+            var matchedPrefixCount: Int? = (first == needle) ? 1 : nil
+            // Unselected rows can omit `rowText` while fuzzy-match spans split a CJK/punctuated
+            // title across adjacent children (e.g. `["3D", "全场景", "融合优化方案", "LY-Analysis", "1d"]`).
+            // Only join without spaces when `proj != nil` so a project badge can never be swallowed
+            // into an outside-of-project title.
+            if matchedPrefixCount == nil, !hasRowText, proj != nil, needle.hasPrefix(first) {
+                var joined = first
+                var spaced = first
+                for i in 1..<cleanedChildren.count {
+                    joined += cleanedChildren[i]
+                    spaced += " " + cleanedChildren[i]
+                    if joined == needle || spaced == needle {
+                        matchedPrefixCount = i + 1
+                        break
+                    }
+                    if !needle.hasPrefix(joined) && !needle.hasPrefix(spaced) {
+                        break
+                    }
+                }
+            }
+            if let matchedPrefixCount {
+                var meta = Array(cleanedChildren.dropFirst(matchedPrefixCount))
                 let hadAge = meta.last.map(isRelativeAge) ?? false
                 if hadAge { meta.removeLast() }
                 while let last = meta.last, last == "delete" || last == "unarchive" { meta.removeLast() }
@@ -312,6 +340,42 @@ public enum AntigravityPickerMatch {
             if !num.isEmpty, num.count <= 4, num.allSatisfy(\.isASCII), num.allSatisfy(\.isNumber) {
                 return true
             }
+        }
+        return false
+    }
+}
+
+/// Matches an Antigravity desktop window against a target conversation.
+/// Prefers authoritative Hub `AXWebArea` URLs (`/c/<conversationId>`) over window titles so
+/// duplicate titles and non-conversation Hub routes (`/`, `/settings`) never false-match, and
+/// renamed/untitled threads still hit the fast path.
+public enum AntigravityWindowMatch {
+    public static func showsConversation(
+        windowTitle: String?,
+        hubURLs: [String],
+        conversationId: String,
+        conversationTitle: String?
+    ) -> Bool {
+        let nonEmptyURLs = hubURLs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !nonEmptyURLs.isEmpty {
+            return nonEmptyURLs.contains { SessionState.antigravityConversationId(fromURL: $0) == conversationId }
+        }
+        return showsTitle(windowTitle, title: conversationTitle)
+    }
+
+    public static func showsTitle(_ windowTitle: String?, title: String?) -> Bool {
+        guard let wt = windowTitle, let title else { return false }
+        let lower = wt.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        let needle = title.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        guard !lower.isEmpty, !needle.isEmpty, lower != "antigravity" else { return false }
+        if lower == needle || lower.hasPrefix(needle + " - ") { return true }
+        // Antigravity truncates long macOS window titles with "..." (~25 chars + ellipsis).
+        let stem: Substring? = lower.hasSuffix("...") ? lower.dropLast(3)
+            : lower.hasSuffix("…") ? lower.dropLast(1) : nil
+        if let stem, stem.count >= 12 {
+            return needle.hasPrefix(stem) || (needle + " - ").hasPrefix(stem)
         }
         return false
     }
