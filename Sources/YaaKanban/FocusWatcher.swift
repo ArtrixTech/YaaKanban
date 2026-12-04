@@ -56,11 +56,16 @@ enum FocusWatcher {
 
     // MARK: AppleScript (iTerm2, Terminal)
 
-    /// Whether AppleScript may drive the app; asks only when `prompt` (the user pressed Allow).
-    static func automationAllowed(_ bundleId: String, prompt: Bool = false) -> Bool {
+    /// Raw TCC Automation status for `bundleId` (`noErr`, `errAEEventWouldRequireUserConsent`, etc.).
+    static func automationStatus(_ bundleId: String, prompt: Bool = false) -> OSStatus {
         let target = NSAppleEventDescriptor(bundleIdentifier: bundleId)
-        guard let desc = target.aeDesc else { return false }
-        return AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, prompt) == noErr
+        guard let desc = target.aeDesc else { return OSStatus(paramErr) }
+        return AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, prompt)
+    }
+
+    /// Whether AppleScript may drive the app; asks only when `prompt` is true.
+    static func automationAllowed(_ bundleId: String, prompt: Bool = false) -> Bool {
+        automationStatus(bundleId, prompt: prompt) == noErr
     }
 
     static func iterm() -> (String, String)? {

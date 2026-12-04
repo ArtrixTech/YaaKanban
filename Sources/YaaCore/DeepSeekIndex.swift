@@ -241,6 +241,7 @@ public enum DeepSeekRuntime {
     private static let cacheTTL: TimeInterval = 2.0
     private static let cacheLock = NSLock()
     private static nonisolated(unsafe) var cache: [String: CacheEntry] = [:]
+    private static nonisolated(unsafe) var fallbackCache: (checkedAt: Date, found: Bool)?
 
     public static func runtimeURL(home: URL = Paths.home()) -> URL {
         home.appendingPathComponent(".dsh/yaakanban/runtime.json")
@@ -248,7 +249,10 @@ public enum DeepSeekRuntime {
 
     /// Clears the short-lived runtime cache (useful in tests or immediately after modifying runtime.json).
     public static func invalidateCache() {
-        cacheLock.withLock { cache.removeAll() }
+        cacheLock.withLock {
+            cache.removeAll()
+            fallbackCache = nil
+        }
     }
 
     public static func loadAlive(home: URL = Paths.home(),
@@ -293,7 +297,19 @@ public enum DeepSeekRuntime {
     public static func hasLiveWebServer(home: URL = Paths.home(),
                                         useCache: Bool = true,
                                         isAlive: ((Int32) -> Bool)? = nil) -> Bool {
-        instance(forPid: nil, home: home, useCache: useCache, isAlive: isAlive) != nil
+        if instance(forPid: nil, home: home, useCache: useCache, isAlive: isAlive) != nil {
+            return true
+        }
+        // When `isAlive` is injected (unit tests), rely strictly on the fixture's runtime.json.
+        guard isAlive == nil else { return false }
+        let now = Date()
+        if useCache, let hit = cacheLock.withLock({ fallbackCache }),
+           now.timeIntervalSince(hit.checkedAt) < cacheTTL {
+            return hit.found
+        }
+        let found = ProcessUtil.findListeningDshWeb() != nil
+        cacheLock.withLock { fallbackCache = (now, found) }
+        return found
     }
 
     /// Equivalent browser URL prefixes for a `webUrl` (treating loopback forms as interchangeable,

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import YaaCore
 
 /// Brings the user back to where a session runs. One adapter per terminal; fallback copies context.
@@ -146,7 +147,7 @@ struct TerminalJumper {
         if s.isAntigravityApp {
             return Self.antigravityRunningApp(for: s) != nil
         }
-        if s.agent == .deepseek, DeepSeekRuntime.instance(forPid: s.agentPid) != nil || Self.deepseekDesktopRunningApp() != nil {
+        if s.agent == .deepseek, DeepSeekRuntime.hasLiveWebServer() || Self.deepseekDesktopRunningApp() != nil {
             return false
         }
         if let t = s.terminal, t.isWave {
@@ -314,27 +315,48 @@ struct TerminalJumper {
     // MARK: DeepSeek Harness (`dsh`)
 
     /// Chromium browsers that share AppleScript `windows -> tabs -> URL` + `active tab index`.
-    private static let chromiumBrowserIds: [String] = [
-        "com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac",
-        "com.vivaldi.Vivaldi", "ai.perplexity.comet", "company.thebrowser.dia",
+    nonisolated private static let chromiumBrowserIds: [String] = [
+        "com.google.Chrome", "com.google.Chrome.canary", "com.google.Chrome.beta",
+        "com.brave.Browser", "com.microsoft.edgemac",
+        "com.vivaldi.Vivaldi", "ai.perplexity.comet",
     ]
-    private static let arcBrowserId = "company.thebrowser.Browser"
-    private static let safariBrowserId = "com.apple.Safari"
+    nonisolated private static let diaBrowserId = "company.thebrowser.dia"
+    nonisolated private static let arcBrowserId = "company.thebrowser.Browser"
+    nonisolated private static let safariBrowserIds: [String] = [
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview",
+    ]
 
-    /// Known browser bundle identifiers eligible for DeepSeek Harness AX window matching.
-    private static let deepseekHostBrowserIds: Set<String> = Set(chromiumBrowserIds + [
-        arcBrowserId, safariBrowserId,
+    /// Known browser bundle identifiers eligible for DeepSeek Harness AX window matching (without a socket peer).
+    private static let deepseekHostBrowserIds: Set<String> = Set(chromiumBrowserIds + safariBrowserIds + [
+        diaBrowserId, arcBrowserId,
         "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly",
         "app.zen-browser.zen", "com.kagi.kagimacOS", "com.operasoftware.Opera",
         "com.operasoftware.OperaGX", "com.sigmaos.sigmaos.macos",
-        "com.google.Chrome.canary", "com.google.Chrome.beta",
-        "com.apple.SafariTechnologyPreview",
+        "com.duckduckgo.macos.browser",
     ])
     private static let deepseekBrowserPWAPrefixes: [String] = [
         "com.google.Chrome.app.", "com.brave.Browser.app.",
         "com.microsoft.edgemac.app.", "com.vivaldi.Vivaldi.app.",
         "com.apple.Safari.WebApp.",
     ]
+
+    /// Bundle identifiers we already asked macOS Automation consent for during this launch.
+    private static var promptedAutomationBrowsers: Set<String> = []
+
+    private struct RunningAppInfo: Sendable {
+        var pid: Int32
+        var bundleId: String?
+        var name: String
+        var isTerminalOrEditor: Bool
+    }
+
+    nonisolated static func scriptKind(for bundleId: String) -> String? {
+        if bundleId == diaBrowserId { return "dia" }
+        if bundleId == arcBrowserId { return "arc" }
+        if safariBrowserIds.contains(bundleId) { return "safari" }
+        if chromiumBrowserIds.contains(bundleId) { return "chromium" }
+        return nil
+    }
 
     static func isDeepSeekHostBrowser(_ app: NSRunningApplication) -> Bool {
         guard let bid = app.bundleIdentifier else { return false }
@@ -352,162 +374,364 @@ struct TerminalJumper {
         }
     }
 
-    /// Focuses DeepSeek Harness: Desktop app if running in desktop profile, else an already-open
-    /// browser tab/window serving `dsh web` (avoiding duplicate tabs), else opens the authenticated
-    /// `dsh web` URL in the default browser.
+    /// Focuses DeepSeek Harness: Desktop app if running in desktop profile, else the exact browser
+    /// currently connected to `dsh web` (discovered via live TCP peer sockets, switching to its
+    /// `dsh web` tab when scriptable), else opens the authenticated `dsh web` URL in the default browser.
+    /// Never falls through to Terminal for a `dsh web` session.
     private func jumpDeepSeek(to s: SessionState) -> Outcome? {
         let instance = DeepSeekRuntime.instance(forPid: s.agentPid, useCache: false)
         if instance?.profile == "desktop", let app = Self.deepseekDesktopRunningApp() {
             app.bringForward()
             return .activated(app.localizedName ?? "DeepSeek")
         }
-        if let instance, let openURL = instance.openURL {
-            let origins = DeepSeekRuntime.matchingOrigins(for: instance.webUrl)
-            let preferredTitle = s.peek?.title ?? s.title
-            let candidates = Self.runningScriptableBrowsers()
-            if candidates.isEmpty {
-                if let app = Self.raiseDeepSeekBrowserWindow(preferredTitle: preferredTitle) {
-                    return .activated(app.localizedName ?? "DeepSeek")
-                }
-                NSWorkspace.shared.open(openURL)
-                return .activated("DeepSeek")
+
+        // Resolve the live `dsh web` server (from `runtime.json`, else directly from `agentPid`
+        // or a running `dsh web` process's listening local TCP port).
+        let directPid = instance?.pid ?? s.agentPid.flatMap { ProcessUtil.isAlive($0) ? $0 : nil }
+        var listenPorts: [UInt16] = []
+        var serverPid: Int32?
+        if let inst = instance, let u = URL(string: inst.webUrl), let p = u.port, p > 0, p <= Int(UInt16.max) {
+            listenPorts = [UInt16(p)]
+            serverPid = inst.pid
+        } else if let directPid {
+            listenPorts = ProcessUtil.listeningLocalPorts(of: directPid)
+            if !listenPorts.isEmpty { serverPid = directPid }
+        }
+        if serverPid == nil && instance == nil, let found = ProcessUtil.findListeningDshWeb() {
+            serverPid = found.pid
+            listenPorts = [found.port]
+        }
+
+        let fallbackWebUrl = listenPorts.first.map { "http://127.0.0.1:\($0)/" }
+        let webUrl = instance?.webUrl ?? fallbackWebUrl
+        let openURL = instance?.openURL ?? webUrl.flatMap(URL.init(string:))
+
+        guard serverPid != nil || openURL != nil else {
+            if let app = Self.deepseekDesktopRunningApp() {
+                app.bringForward()
+                return .activated(app.localizedName ?? "DeepSeek")
             }
-            DispatchQueue.global(qos: .userInitiated).async {
-                // Check Automation permission off the main thread so AEDeterminePermissionToAutomateTarget never stalls UI.
-                let authorized = candidates.filter { FocusWatcher.automationAllowed($0.bundleId) }
-                let matchedBundle = Self.focusBrowserTab(origins: origins, browsers: authorized)
+            if let app = Self.raiseDeepSeekBrowserWindow(preferredTitle: s.peek?.title ?? s.title) {
+                return .activated(app.localizedName ?? "DeepSeek")
+            }
+            // Only fall through to terminal for a live non-web `dsh` CLI/TUI process.
+            return s.agentPid.map(ProcessUtil.isAlive) == true ? nil : .copied
+        }
+
+        var origins: [String] = []
+        var seenOrigins: Set<String> = []
+        if let webUrl {
+            for o in DeepSeekRuntime.matchingOrigins(for: webUrl) where seenOrigins.insert(o).inserted {
+                origins.append(o)
+            }
+        }
+        for port in listenPorts {
+            for o in ["http://127.0.0.1:\(port)", "http://localhost:\(port)", "http://[::1]:\(port)"]
+                where seenOrigins.insert(o).inserted {
+                origins.append(o)
+            }
+        }
+
+        let preferredTitle = s.peek?.title ?? s.title
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let terminalIds = Set(Self.termProgramIds.values)
+        let runningApps: [RunningAppInfo] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard !app.isTerminated, app.activationPolicy == .regular, app.processIdentifier != selfPid else { return nil }
+            let bid = app.bundleIdentifier
+            let isTermOrEd = bid.map { Self.editors.contains($0) || terminalIds.contains($0) } ?? false
+            return RunningAppInfo(pid: app.processIdentifier, bundleId: bid,
+                                  name: app.localizedName ?? "", isTerminalOrEditor: isTermOrEd)
+        }
+        let runningScriptables = Self.runningScriptableBrowsers()
+        let serverPidCopy = serverPid
+        let portsCopy = Set(listenPorts)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let peerPids = serverPidCopy.map { ProcessUtil.tcpPeerPids(connectedToServerPid: $0, ports: portsCopy) } ?? []
+            let connected = Self.resolveConnectedApps(peerPids: peerPids, running: runningApps)
+
+            if !connected.isEmpty {
+                // 1. If a connected browser ALREADY has Automation permission, switch straight to the exact tab.
+                let alreadyAllowed: [(String, String)] = connected.compactMap { app in
+                    guard let bid = app.bundleId, let kind = Self.scriptKind(for: bid),
+                          FocusWatcher.automationAllowed(bid) else { return nil }
+                    return (bid, kind)
+                }
+                if let matchedBid = Self.focusBrowserTab(origins: origins, browsers: alreadyAllowed) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { Self.bringRunningAppForward(bundleId: matchedBid) }
+                    }
+                    return
+                }
+                // 2. Otherwise check AX window titles on the connected browser(s) first (zero prompt if active tab),
+                //    then offer a one-time Automation prompt for that single connected browser if buried in a background tab.
+                let connectedPids = Set(connected.map(\.pid))
+                let promptCandidate: (pid: Int32, bundleId: String, kind: String)? = connected.compactMap { app in
+                    guard let bid = app.bundleId, let kind = Self.scriptKind(for: bid) else { return nil }
+                    guard FocusWatcher.automationStatus(bid, prompt: false) == OSStatus(errAEEventWouldRequireUserConsent) else { return nil }
+                    return (app.pid, bid, kind)
+                }.first
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        if let bid = matchedBundle,
-                           let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first(where: { !$0.isTerminated }) {
-                            app.bringForward()
+                        if Self.raiseDeepSeekBrowserWindow(preferredTitle: preferredTitle, allowedPids: connectedPids) != nil {
                             return
                         }
-                        if Self.raiseDeepSeekBrowserWindow(preferredTitle: preferredTitle) != nil {
+                        if let cand = promptCandidate, Self.promptedAutomationBrowsers.insert(cand.bundleId).inserted {
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                if FocusWatcher.automationAllowed(cand.bundleId, prompt: true) {
+                                    _ = Self.focusBrowserTab(origins: origins, browsers: [(cand.bundleId, cand.kind)])
+                                }
+                                DispatchQueue.main.async {
+                                    MainActor.assumeIsolated { Self.bringRunningAppForward(pid: cand.pid) }
+                                }
+                            }
                             return
                         }
+                        // Non-scriptable browser (Firefox/Zen/Orion/PWA) or Automation declined: still bring that exact browser forward.
+                        Self.bringRunningAppForward(pid: connected[0].pid)
+                    }
+                }
+                return
+            }
+
+            // No browser currently has an open TCP connection to `dsh web`: check already-authorized tabs,
+            // then AX window titles, else open the URL cleanly in the default browser.
+            let authorized = runningScriptables.filter { FocusWatcher.automationAllowed($0.bundleId) }
+            let matchedBundle = Self.focusBrowserTab(origins: origins, browsers: authorized)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let bid = matchedBundle {
+                        Self.bringRunningAppForward(bundleId: bid)
+                        return
+                    }
+                    if Self.raiseDeepSeekBrowserWindow(preferredTitle: preferredTitle) != nil {
+                        return
+                    }
+                    if let openURL {
                         NSWorkspace.shared.open(openURL)
                     }
                 }
             }
-            return .activated("DeepSeek")
         }
-        // Fallback when `runtime.json` has not been written yet (e.g. before HMR attaches):
-        // still focus Desktop app or an open browser window titled "DeepSeek Harness".
-        if let app = Self.deepseekDesktopRunningApp() {
+        return .activated("DeepSeek")
+    }
+
+    private static func bringRunningAppForward(pid: Int32) {
+        if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+            if app.isHidden { app.unhide() }
             app.bringForward()
-            return .activated(app.localizedName ?? "DeepSeek")
         }
-        if let app = Self.raiseDeepSeekBrowserWindow(preferredTitle: s.peek?.title ?? s.title) {
-            return .activated(app.localizedName ?? "DeepSeek")
+    }
+
+    private static func bringRunningAppForward(bundleId: String) {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first(where: { !$0.isTerminated }) {
+            if app.isHidden { app.unhide() }
+            app.bringForward()
         }
-        return nil
+    }
+
+    /// Maps local TCP peer PIDs connected to `dsh web` to their owning regular browser GUI apps.
+    nonisolated private static func resolveConnectedApps(peerPids: [Int32], running: [RunningAppInfo]) -> [RunningAppInfo] {
+        let byPid = Dictionary(uniqueKeysWithValues: running.map { ($0.pid, $0) })
+        var out: [RunningAppInfo] = []
+        var seen: Set<Int32> = []
+        for peerPid in peerPids {
+            var cur = peerPid
+            var matched: RunningAppInfo?
+            for _ in 0..<12 {
+                if let app = byPid[cur] {
+                    matched = app
+                    break
+                }
+                guard let up = ProcessUtil.parent(of: cur), up > 1, up != cur else { break }
+                cur = up
+            }
+            if let app = matched {
+                if !app.isTerminalOrEditor && seen.insert(app.pid).inserted {
+                    out.append(app)
+                }
+            } else if ProcessUtil.path(of: peerPid)?.hasSuffix("/com.apple.WebKit.Networking") == true {
+                // Safari / Safari Web App network process is launchd-parented (`ppid == 1`).
+                let safariWebApp = running.first {
+                    $0.bundleId?.hasPrefix("com.apple.Safari.WebApp.") == true
+                        && ($0.name.lowercased().contains("deepseek") || $0.name.lowercased() == "dsh")
+                }
+                let safari = running.first { $0.bundleId == "com.apple.Safari" }
+                    ?? running.first { $0.bundleId == "com.apple.SafariTechnologyPreview" }
+                if let app = safariWebApp ?? safari, seen.insert(app.pid).inserted {
+                    out.append(app)
+                }
+            }
+        }
+        return out
     }
 
     /// Running browsers that support AppleScript tab lookup (checked for Automation permission off-main).
     private static func runningScriptableBrowsers() -> [(bundleId: String, kind: String)] {
         let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.isTerminated ? nil : $0.bundleIdentifier })
         var out: [(String, String)] = []
+        if running.contains(diaBrowserId) { out.append((diaBrowserId, "dia")) }
+        if running.contains(arcBrowserId) { out.append((arcBrowserId, "arc")) }
         for bid in chromiumBrowserIds where running.contains(bid) {
             out.append((bid, "chromium"))
         }
-        if running.contains(arcBrowserId) { out.append((arcBrowserId, "arc")) }
-        if running.contains(safariBrowserId) { out.append((safariBrowserId, "safari")) }
+        for bid in safariBrowserIds where running.contains(bid) {
+            out.append((bid, "safari"))
+        }
         return out
+    }
+
+    /// Builds an AppleScript with a literal allowlisted bundle ID so `osascript` loads the target
+    /// browser's `.sdef` dictionary at compile time (`tell application id <var>` cannot compile
+    /// browser-specific terms like `active tab index`, `focus`, or `profiles`).
+    nonisolated static func browserTabScript(bundleId: String, kind: String) -> String? {
+        guard scriptKind(for: bundleId) == kind else { return nil }
+        switch kind {
+        case "dia":
+            return """
+            on run argv
+                tell application id "\(bundleId)"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            try
+                                set u to URL of t
+                                if u is not missing value then
+                                    repeat with p in argv
+                                        if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                            focus t
+                                            return "FOUND"
+                                        end if
+                                    end repeat
+                                end if
+                            end try
+                        end repeat
+                        try
+                            repeat with prof in profiles of w
+                                repeat with t in tabs of prof
+                                    try
+                                        set u to URL of t
+                                        if u is not missing value then
+                                            repeat with p in argv
+                                                if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                                    focus t
+                                                    return "FOUND"
+                                                end if
+                                            end repeat
+                                        end if
+                                    end try
+                                end repeat
+                            end repeat
+                        end try
+                    end repeat
+                end tell
+                return "NONE"
+            end run
+            """
+        case "safari":
+            return """
+            on run argv
+                tell application id "\(bundleId)"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            try
+                                set u to URL of t
+                                if u is not missing value then
+                                    repeat with p in argv
+                                        if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                            set current tab of w to t
+                                            set index of w to 1
+                                            return "FOUND"
+                                        end if
+                                    end repeat
+                                end if
+                            end try
+                        end repeat
+                    end repeat
+                end tell
+                return "NONE"
+            end run
+            """
+        case "arc":
+            return """
+            on run argv
+                tell application id "\(bundleId)"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            try
+                                set u to URL of t
+                                if u is not missing value then
+                                    repeat with p in argv
+                                        if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                            tell t to select
+                                            set index of w to 1
+                                            return "FOUND"
+                                        end if
+                                    end repeat
+                                end if
+                            end try
+                        end repeat
+                        try
+                            repeat with sp in spaces of w
+                                repeat with t in tabs of sp
+                                    try
+                                        set u to URL of t
+                                        if u is not missing value then
+                                            repeat with p in argv
+                                                if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                                    tell t to select
+                                                    set index of w to 1
+                                                    return "FOUND"
+                                                end if
+                                            end repeat
+                                        end if
+                                    end try
+                                end repeat
+                            end repeat
+                        end try
+                    end repeat
+                end tell
+                return "NONE"
+            end run
+            """
+        case "chromium":
+            return """
+            on run argv
+                tell application id "\(bundleId)"
+                    repeat with w in windows
+                        set tabIdx to 0
+                        repeat with t in tabs of w
+                            set tabIdx to tabIdx + 1
+                            try
+                                set u to URL of t
+                                if u is not missing value then
+                                    repeat with p in argv
+                                        if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                            set active tab index of w to tabIdx
+                                            set index of w to 1
+                                            return "FOUND"
+                                        end if
+                                    end repeat
+                                end if
+                            end try
+                        end repeat
+                    end repeat
+                end tell
+                return "NONE"
+            end run
+            """
+        default:
+            return nil
+        }
     }
 
     /// Runs AppleScript off the main thread (2 s timeout per browser) to select a tab whose URL matches `origins`.
     nonisolated private static func focusBrowserTab(origins: [String], browsers: [(bundleId: String, kind: String)]) -> String? {
         guard !origins.isEmpty else { return nil }
         for (bid, kind) in browsers {
-            let script: String
-            let argv: [String]
-            switch kind {
-            case "safari":
-                script = """
-                on run argv
-                    tell application id "com.apple.Safari"
-                        repeat with w in windows
-                            repeat with t in tabs of w
-                                try
-                                    set u to URL of t
-                                    if u is not missing value then
-                                        repeat with p in argv
-                                            if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
-                                                set current tab of w to t
-                                                set index of w to 1
-                                                return "FOUND"
-                                            end if
-                                        end repeat
-                                    end if
-                                end try
-                            end repeat
-                        end repeat
-                    end tell
-                    return "NONE"
-                end run
-                """
-                argv = origins
-            case "arc":
-                script = """
-                on run argv
-                    set bid to item 1 of argv
-                    set prefs to items 2 thru -1 of argv
-                    tell application id bid
-                        repeat with w in windows
-                            repeat with t in tabs of w
-                                try
-                                    set u to URL of t
-                                    if u is not missing value then
-                                        repeat with p in prefs
-                                            if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
-                                                tell t to select
-                                                set index of w to 1
-                                                return "FOUND"
-                                            end if
-                                        end repeat
-                                    end if
-                                end try
-                            end repeat
-                        end repeat
-                    end tell
-                    return "NONE"
-                end run
-                """
-                argv = [bid] + origins
-            default:
-                script = """
-                on run argv
-                    set bid to item 1 of argv
-                    set prefs to items 2 thru -1 of argv
-                    tell application id bid
-                        repeat with w in windows
-                            set tabIdx to 0
-                            repeat with t in tabs of w
-                                set tabIdx to tabIdx + 1
-                                try
-                                    set u to URL of t
-                                    if u is not missing value then
-                                        repeat with p in prefs
-                                            if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
-                                                set active tab index of w to tabIdx
-                                                set index of w to 1
-                                                return "FOUND"
-                                            end if
-                                        end repeat
-                                    end if
-                                end try
-                            end repeat
-                        end repeat
-                    end tell
-                    return "NONE"
-                end run
-                """
-                argv = [bid] + origins
-            }
+            guard let script = browserTabScript(bundleId: bid, kind: kind) else { continue }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", script, "--"] + argv
+            p.arguments = ["-e", script, "--"] + origins
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = FileHandle.nullDevice
@@ -528,14 +752,14 @@ struct TerminalJumper {
 
     /// Uses Accessibility (when already granted) to raise an open browser or PWA window whose title
     /// shows DeepSeek Harness (`<title> — DeepSeek Harness` or `DeepSeek Harness`).
-    private static func raiseDeepSeekBrowserWindow(preferredTitle: String?) -> NSRunningApplication? {
+    private static func raiseDeepSeekBrowserWindow(preferredTitle: String?, allowedPids: Set<Int32>? = nil) -> NSRunningApplication? {
         guard AXIsProcessTrusted() else { return nil }
         let selfPid = ProcessInfo.processInfo.processIdentifier
         let wanted = preferredTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var fallback: (app: NSRunningApplication, window: AXUIElement)?
         for app in NSWorkspace.shared.runningApplications
-            where !app.isTerminated && app.activationPolicy == .regular
-                  && app.processIdentifier != selfPid && isDeepSeekHostBrowser(app) {
+            where !app.isTerminated && app.activationPolicy == .regular && app.processIdentifier != selfPid
+                  && (allowedPids.map { $0.contains(app.processIdentifier) } ?? isDeepSeekHostBrowser(app)) {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             var v: AnyObject?
             guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &v) == .success,
@@ -547,6 +771,7 @@ struct TerminalJumper {
                 if !wanted.isEmpty && title.contains(wanted) {
                     AXUIElementPerformAction(w, kAXRaiseAction as CFString)
                     AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    if app.isHidden { app.unhide() }
                     app.bringForward()
                     return app
                 }
@@ -556,6 +781,7 @@ struct TerminalJumper {
         if let hit = fallback {
             AXUIElementPerformAction(hit.window, kAXRaiseAction as CFString)
             AXUIElementSetAttributeValue(hit.window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            if hit.app.isHidden { hit.app.unhide() }
             hit.app.bringForward()
             return hit.app
         }
@@ -937,14 +1163,17 @@ struct TabbyTabBar {
 }
 
 /// Antigravity Desktop App: Electron app without a conversation deep-link URL scheme.
-/// 1. If a window's title already shows the target conversation, raise it directly.
+/// 1. If a window's Hub URL (`/c/<conversationId>`) or title already shows the target conversation,
+///    raise it directly.
 /// 2. Otherwise enable `AXManualAccessibility`, find the sidebar `<a href="/c/<conversationId>">`
 ///    `AXLink` (via Chromium's native `AXLinkSearchKey` predicate with a DFS fallback), scroll it
 ///    into view, and press it.
-/// 3. If the conversation isn't currently mounted in the sidebar (e.g. hidden behind "Show more",
-///    collapsed project, or archived) and we know its real title, fall back to Antigravity's `⌘K`
-///    conversation picker (`conversations:<title>`) and press the exact matching result (closing
-///    with Escape if no exact match appears).
+/// 3. If the conversation isn't currently mounted in the sidebar (e.g. hidden behind "Show N More",
+///    collapsed project, scrolled offscreen, or archived) and we know its real title, open the
+///    Hub's conversation picker via its "Search Conversations" AX button (with `⌘K` fallback),
+///    locate the picker dialog directly inside the Hub `AXWebArea` via BFS (not solely via
+///    `kAXFocusedUIElement`, which stays on the toolbar button after `AXPress`), search
+///    `conversations:<title>`, and press the exact matching result (closing on failure if opened here).
 struct AntigravityAdapter: Sendable {
     let pid: pid_t
     let conversationId: String
@@ -958,32 +1187,49 @@ struct AntigravityAdapter: Sendable {
     var windowProject: String? = nil
     var attempts: Int = 8
 
+    /// Serializes AX jumps so rapid clicks cannot race on the same Antigravity picker dialog.
+    private static let jumpQueue = DispatchQueue(label: "com.artrix.yaakanban.antigravity-jump", qos: .userInitiated)
+    private static let generation = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+    private static func nextGeneration() -> UInt64 {
+        generation.withLock { g in
+            g &+= 1
+            return g
+        }
+    }
+
+    private static func isCurrent(_ gen: UInt64) -> Bool {
+        generation.withLock { $0 == gen }
+    }
+
     func selectConversation() {
         let pid = pid, id = conversationId, title = conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let sqTitle = sideQuestionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let project = project, hasUnknownProject = hasUnknownProject
         let fallbackProject = windowProject ?? project
         let maxAttempts = attempts
-        DispatchQueue.global(qos: .userInitiated).async {
+        let gen = Self.nextGeneration()
+        Self.jumpQueue.async {
+            guard Self.isCurrent(gen) else { return }
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-            // Fast path: conversation is already open in a window ("<title> - <project> - Antigravity").
-            if let title, !title.isEmpty {
-                let windows = Self.realWindows(of: app)
-                if let w = windows.first(where: { Self.windowShowsTitle($0, title: title) }) {
-                    Self.raise(w, in: app)
-                    if let sqTitle, !sqTitle.isEmpty {
-                        Self.selectSideQuestionTab(in: w, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: true)
-                    }
-                    return
+            // Fast path: conversation is already open in a window (exact Hub `/c/<id>` URL, else title).
+            let initialWindows = Self.realWindows(of: app)
+            if let w = initialWindows.first(where: { Self.windowShowsConversation($0, id: id, title: title) }) {
+                Self.raise(w, in: app)
+                if let sqTitle, !sqTitle.isEmpty {
+                    Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: true)
                 }
+                return
             }
 
             // Primary path: exact UUID match against sidebar/history `<a href="/c/<id>">` links.
             var sawConvoLinksOnPriorAttempt = false
             for attempt in 0..<maxAttempts {
+                guard Self.isCurrent(gen) else { return }
                 if attempt > 0 { usleep(200_000) }
+                guard Self.isCurrent(gen) else { return }
                 let windows = Self.realWindows(of: app)
                 var sawConvoLinks = false
                 for w in windows {
@@ -993,7 +1239,7 @@ struct AntigravityAdapter: Sendable {
                         usleep(30_000)
                         if AXUIElementPerformAction(link, kAXPressAction as CFString) == .success {
                             if let sqTitle, !sqTitle.isEmpty {
-                                Self.selectSideQuestionTab(in: w, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: false)
+                                Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: false)
                             }
                             return
                         }
@@ -1003,16 +1249,22 @@ struct AntigravityAdapter: Sendable {
                 sawConvoLinksOnPriorAttempt = sawConvoLinks
             }
 
+            guard Self.isCurrent(gen) else { return }
+
             // Fallback: conversation is not mounted in the virtualized sidebar (scrolled offscreen,
-            // hidden behind "Show more", collapsed project/sidebar, or archived).
-            // Open Antigravity's `⌘K` conversation picker and select the matching row.
+            // hidden behind "Show N More", collapsed project/sidebar, or archived).
+            // Open Antigravity's conversation picker and select the matching row.
             if let title, !title.isEmpty,
-               let w = Self.openViaPicker(app: app, pid: pid, title: title, project: project, hasUnknownProject: hasUnknownProject) {
+               let w = Self.openViaPicker(app: app, pid: pid, conversationId: id, title: title,
+                                          project: project, hasUnknownProject: hasUnknownProject,
+                                          windowProject: fallbackProject, generation: gen) {
                 if let sqTitle, !sqTitle.isEmpty {
-                    Self.selectSideQuestionTab(in: w, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: false)
+                    Self.selectSideQuestionTab(in: w, conversationId: id, hostTitle: title, sideQuestionTitle: sqTitle, alreadyOnHost: false)
                 }
                 return
             }
+
+            guard Self.isCurrent(gen) else { return }
 
             // Final fallback: raise a window matching the project name, or the first window.
             let windows = Self.realWindows(of: app)
@@ -1032,19 +1284,15 @@ struct AntigravityAdapter: Sendable {
         kAXTextFieldRole as String, kAXTextAreaRole as String,
     ]
 
-    private static func windowShowsTitle(_ w: AXUIElement, title: String) -> Bool {
-        guard let wt = attr(w, kAXTitleAttribute) as? String else { return false }
-        let lower = wt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let needle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty, !needle.isEmpty else { return false }
-        if lower == needle || lower.hasPrefix(needle + " - ") { return true }
-        // Antigravity truncates long macOS window titles with "..." (~25 chars + ellipsis).
-        let stem: Substring? = lower.hasSuffix("...") ? lower.dropLast(3)
-            : lower.hasSuffix("…") ? lower.dropLast(1) : nil
-        if let stem, stem.count >= 12 {
-            return needle.hasPrefix(stem) || (needle + " - ").hasPrefix(stem)
-        }
-        return false
+    private static func windowShowsConversation(_ w: AXUIElement, id: String, title: String?) -> Bool {
+        let wt = attr(w, kAXTitleAttribute) as? String
+        let hubURLs = prioritizedHubWebAreas(in: w).compactMap(linkURL)
+        return AntigravityWindowMatch.showsConversation(
+            windowTitle: wt,
+            hubURLs: hubURLs,
+            conversationId: id,
+            conversationTitle: title
+        )
     }
 
     private static func raise(_ w: AXUIElement, in app: AXUIElement) {
@@ -1110,65 +1358,101 @@ struct AntigravityAdapter: Sendable {
         return nil
     }
 
-    /// Uses Antigravity's `⌘K` conversation picker when a conversation is not mounted in the
-    /// virtualized sidebar DOM. Recognizes Antigravity's Hub `AXApplicationDialog` + ARIA
-    /// `AXComboBox` (`aria-activedescendant` moves `kAXFocusedUIElement` onto the highlighted
-    /// `AXStaticText` row) while leaving unrelated Hub modals (Settings, Delete, Rename) and
-    /// embedded guest browser views untouched. Always prefixes `conversations:` so both Unified
-    /// Search and titles starting with `files:`/`search:`/`>` stay scoped to Conversations.
-    private static func openViaPicker(app: AXUIElement, pid: pid_t, title: String,
-                                      project: String?, hasUnknownProject: Bool) -> AXUIElement? {
-        // Wait briefly for `activateAntigravity()` to make Antigravity frontmost (including Space switches).
-        var front = false
-        for _ in 0..<12 {
-            if isFrontmost(app) { front = true; break }
-            usleep(40_000)
-        }
-        guard front else { return nil }
+    private enum HubDialogState {
+        case picker(dialog: AXUIElement, field: AXUIElement)
+        case otherModal
+        case none
 
-        // Ensure a real AXWindow is raised before opening the picker.
-        guard let window = realWindows(of: app).first else { return nil }
+        var pickerPair: (dialog: AXUIElement, field: AXUIElement)? {
+            if case let .picker(dialog, field) = self { return (dialog, field) }
+            return nil
+        }
+
+        var isPicker: Bool { pickerPair != nil }
+    }
+
+    /// Uses Antigravity's conversation picker when a conversation is not mounted in the virtualized
+    /// sidebar DOM. Opens via the Hub's `"Search Conversations"` `AXButton` first (pure AX, avoiding
+    /// `CGEvent` keyboard focus / IME / guest-browser pitfalls, with `⌘K` as secondary fallback),
+    /// locates the `AXApplicationDialog` directly in the Hub `AXWebArea` via shallow BFS (so
+    /// `kAXFocusedUIElement` staying on the toolbar button does not hide the open picker), leaves
+    /// unrelated Hub modals (Settings, Delete, Rename) untouched, and prefixes `conversations:` so
+    /// both Unified Search and prefix-colliding titles stay scoped to Conversations.
+    private static func openViaPicker(app: AXUIElement, pid: pid_t, conversationId: String,
+                                      title: String, project: String?, hasUnknownProject: Bool,
+                                      windowProject: String?, generation: UInt64) -> AXUIElement? {
+        let windows = realWindows(of: app)
+        guard !windows.isEmpty else { return nil }
+
+        // Reuse a window that already has the picker open, else prefer the target project's window.
+        let window = windows.first { hubDialogState(in: $0, app: app).isPicker }
+            ?? windowProject.flatMap { p in
+                windows.first { (attr($0, kAXTitleAttribute) as? String)?.localizedCaseInsensitiveContains(p) == true }
+            }
+            ?? windows[0]
         raise(window, in: app)
 
-        // Reuse an already-open conversation picker so ⌘K does not toggle it closed;
-        // if an unrelated Hub modal (Settings, Delete confirmation, Rename) is open, leave it alone.
         var openedHere = false
-        var picker = focusedPicker(of: app)
-        if picker == nil {
-            if let focused = focusedElement(of: app),
-               let dlg = ancestorDialog(of: focused),
-               enclosingWebArea(of: dlg).map(isHubWebArea) == true {
-                return nil
-            }
-            // If focus is inside a guest browser WebArea (e.g. GitHub/Notion/Pinterest), skip ⌘K
-            // so we don't trigger the guest page's own modal; use the Hub's Search button directly.
-            if !isFocusedInGuestWebArea(of: app) {
-                postKey(0x28, flags: .maskCommand, to: pid)
-                openedHere = true
-                picker = waitForFocusedPicker(of: app, attempts: 8)
-            }
-            if picker == nil, let btn = findHubSearchButton(in: window),
+        var picker: (dialog: AXUIElement, field: AXUIElement)?
+        switch hubDialogState(in: window, app: app) {
+        case .picker(let dialog, let field):
+            picker = (dialog, field)
+        case .otherModal:
+            // Unrelated Hub modal (Settings, Delete confirmation, Rename): leave it alone.
+            return nil
+        case .none:
+            // Primary: press the Hub toolbar's "Search Conversations" button directly via AX.
+            if let btn = findHubSearchButton(in: window),
                AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
                 openedHere = true
-                picker = waitForFocusedPicker(of: app, attempts: 8)
+                picker = waitForHubPicker(in: window, app: app, attempts: 14, generation: generation)
+            }
+            // Fallback: ⌘K only if the toolbar button wasn't found or failed to open the picker.
+            if picker == nil, isCurrent(generation) {
+                var front = isFrontmost(app)
+                if !front {
+                    for _ in 0..<10 {
+                        guard isCurrent(generation) else { return nil }
+                        usleep(40_000)
+                        if isFrontmost(app) { front = true; break }
+                    }
+                }
+                if front,
+                   case .none = hubDialogState(in: window, app: app),
+                   !isFocusedInGuestWebArea(of: app, in: window) {
+                    postKey(0x28, flags: .maskCommand, to: pid)
+                    openedHere = true
+                    picker = waitForHubPicker(in: window, app: app, attempts: 10, generation: generation)
+                }
             }
         }
+
         guard let (dialog, field) = picker else {
+            if openedHere { closePickerIfOpen(in: window, app: app, pid: pid) }
+            return nil
+        }
+
+        guard isCurrent(generation) else {
+            if openedHere { closePickerIfOpen(in: window, app: app, pid: pid) }
             return nil
         }
 
         // Always prefix `conversations:`: Antigravity strips only the leading `conversations:` token
         // even when already in Conversations scope, keeping Unified Search and prefix-colliding
         // titles (`Search: ...`, `Files: ...`, `> ...`) scoped to Conversations.
-        let query = "conversations:\(title)"
+        let query = AntigravityPickerMatch.query(forTitle: title)
         guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, query as CFString) == .success else {
-            if openedHere && focusedPicker(of: app) != nil { postKey(0x35, flags: [], to: pid) }
+            if openedHere { closePickerIfOpen(in: window, app: app, pid: pid) }
             return nil
         }
 
         // Wait for search results (FTS / Redux cache) and activate the matching row inside the dialog.
-        for attempt in 0..<12 {
+        for attempt in 0..<14 {
             usleep(80_000)
+            guard isCurrent(generation) else {
+                if openedHere { closePickerIfOpen(in: window, app: app, pid: pid) }
+                return nil
+            }
             let rows = pickerRows(in: dialog, excluding: field)
             let candidates = rows.map { row in
                 AntigravityPickerMatch.Candidate(rowText: elementText(row), childTexts: rowChildTexts(row))
@@ -1182,11 +1466,12 @@ struct AntigravityAdapter: Sendable {
             ) {
                 let match = rows[idx]
                 if pressElementOrAncestor(match, within: dialog) {
-                    if waitForPickerActivation(app: app, window: window, title: title) {
+                    if waitForPickerActivation(app: app, window: window, conversationId: conversationId, title: title) {
                         return window
                     }
                     // If AXPress only highlighted the row (`aria-activedescendant`), confirm with Return.
-                    if let focused = focusedElement(of: app),
+                    if isFrontmost(app),
+                       let focused = focusedElement(of: app),
                        ancestorDialog(of: focused).map({ CFEqual($0, dialog) }) == true,
                        (CFEqual(focused, match) || AntigravityPickerMatch.score(
                            rowText: elementText(focused),
@@ -1196,7 +1481,7 @@ struct AntigravityAdapter: Sendable {
                            hasUnknownProject: hasUnknownProject
                        ) != nil) {
                         postKey(0x24, flags: [], to: pid)
-                        if waitForPickerActivation(app: app, window: window, title: title) {
+                        if waitForPickerActivation(app: app, window: window, conversationId: conversationId, title: title) {
                             return window
                         }
                     }
@@ -1204,8 +1489,8 @@ struct AntigravityAdapter: Sendable {
             }
         }
         // Leave Antigravity clean only if we opened the picker and it is still open.
-        if openedHere && focusedPicker(of: app) != nil {
-            postKey(0x35, flags: [], to: pid)
+        if openedHere {
+            closePickerIfOpen(in: window, app: app, pid: pid)
         }
         return nil
     }
@@ -1213,18 +1498,14 @@ struct AntigravityAdapter: Sendable {
     /// Activates the `/btw` side-question tab (`agy-aux-tab`) inside the host conversation's right
     /// side panel. Expands a collapsed side panel (`Toggle Side Panel`, `AXExpanded == false`) when
     /// needed, and collapses it back if no matching tab exists there.
-    private static func selectSideQuestionTab(in window: AXUIElement, hostTitle: String?, sideQuestionTitle: String, alreadyOnHost: Bool) {
+    private static func selectSideQuestionTab(in window: AXUIElement, conversationId: String, hostTitle: String?, sideQuestionTitle: String, alreadyOnHost: Bool) {
         if !alreadyOnHost {
-            if let hostTitle, !hostTitle.isEmpty {
-                var navigated = false
-                for _ in 0..<10 {
-                    usleep(80_000)
-                    if windowShowsTitle(window, title: hostTitle) { navigated = true; break }
-                }
-                guard navigated else { return }
-            } else {
-                usleep(250_000)
+            var navigated = false
+            for _ in 0..<10 {
+                usleep(80_000)
+                if windowShowsConversation(window, id: conversationId, title: hostTitle) { navigated = true; break }
             }
+            guard navigated else { return }
         }
 
         let needle = sideQuestionTitle.lowercased()
@@ -1334,7 +1615,7 @@ struct AntigravityAdapter: Sendable {
 
     private static func enclosingWebArea(of e: AXUIElement) -> AXUIElement? {
         var cur = e
-        for _ in 0..<24 {
+        for _ in 0..<64 {
             let role = attr(cur, kAXRoleAttribute) as? String
             if role == "AXWebArea" { return cur }
             if role == (kAXWindowRole as String) { return nil }
@@ -1345,15 +1626,16 @@ struct AntigravityAdapter: Sendable {
         return nil
     }
 
-    private static func isFocusedInGuestWebArea(of app: AXUIElement) -> Bool {
+    private static func isFocusedInGuestWebArea(of app: AXUIElement, in window: AXUIElement) -> Bool {
         guard let focused = focusedElement(of: app),
               let area = enclosingWebArea(of: focused) else { return false }
-        return !isHubWebArea(area)
+        if hubTitleMatch(area) { return false }
+        return !prioritizedHubWebAreas(in: window).contains { CFEqual($0, area) }
     }
 
     private static func ancestorDialog(of e: AXUIElement) -> AXUIElement? {
         var cur = e
-        for _ in 0..<10 {
+        for _ in 0..<16 {
             let role = attr(cur, kAXRoleAttribute) as? String
             let subrole = attr(cur, kAXSubroleAttribute) as? String
             if subrole == "AXApplicationDialog" || role == "AXDialog" || role == "AXSheet" { return cur }
@@ -1365,17 +1647,77 @@ struct AntigravityAdapter: Sendable {
         return nil
     }
 
-    /// Returns Antigravity's Hub conversation/command picker `(dialog, field)` only when the focused
-    /// dialog lives inside a Hub `AXWebArea` AND looks like the conversation picker (preventing
-    /// interference with Settings, Dictation Languages, Rename, Delete, or guest-browser modals).
-    private static func focusedPicker(of app: AXUIElement) -> (dialog: AXUIElement, field: AXUIElement)? {
-        guard let focused = focusedElement(of: app),
-              let dialog = ancestorDialog(of: focused),
-              enclosingWebArea(of: dialog).map(isHubWebArea) == true else { return nil }
+    /// Inspects open dialogs inside `window`'s Hub `AXWebArea`(s), distinguishing Antigravity's
+    /// conversation picker from unrelated Hub modals (Settings, Delete, Rename) and ignoring
+    /// embedded guest browser pages (including `localhost` dev servers).
+    /// Checks `kAXFocusedUIElement` first (O(1) when focus is inside the dialog), then runs a
+    /// shallow BFS from the Hub `AXWebArea` so modals opened via `"Search Conversations"` `AXPress`
+    /// (which leaves focus on the toolbar button) are found in ~20 nodes even on huge transcripts.
+    private static func hubDialogState(in window: AXUIElement, app: AXUIElement) -> HubDialogState {
+        let hubAreas = prioritizedHubWebAreas(in: window)
+        guard !hubAreas.isEmpty else { return .none }
+
+        if let focused = focusedElement(of: app),
+           let dialog = ancestorDialog(of: focused),
+           let area = enclosingWebArea(of: dialog),
+           hubAreas.contains(where: { CFEqual($0, area) }) {
+            return classifyHubDialog(dialog)
+        }
+
+        var sawOtherModal = false
+        for area in hubAreas {
+            for dialog in findDialogsBFS(in: area) {
+                switch classifyHubDialog(dialog) {
+                case .picker(let d, let field):
+                    return .picker(dialog: d, field: field)
+                case .otherModal:
+                    sawOtherModal = true
+                case .none:
+                    break
+                }
+            }
+        }
+        return sawOtherModal ? .otherModal : .none
+    }
+
+    private static func classifyHubDialog(_ dialog: AXUIElement) -> HubDialogState {
         var visited = 0
-        guard let input = findPickerInput(in: dialog, depth: 0, visited: &visited) else { return nil }
-        guard isConversationPicker(dialog: dialog, field: input) else { return nil }
-        return (dialog, input)
+        if let input = findPickerInput(in: dialog, depth: 0, visited: &visited),
+           isConversationPicker(dialog: dialog, field: input) {
+            return .picker(dialog: dialog, field: input)
+        }
+        return .otherModal
+    }
+
+    private static func findDialogsBFS(in area: AXUIElement) -> [AXUIElement] {
+        var dialogs: [AXUIElement] = []
+        var queue: [(AXUIElement, Int)] = [(area, 0)]
+        var head = 0
+        var visited = 0
+        while head < queue.count, visited < 1_500 {
+            let (cur, depth) = queue[head]
+            head += 1
+            visited += 1
+            if depth > 0 {
+                let role = attr(cur, kAXRoleAttribute) as? String
+                let subrole = attr(cur, kAXSubroleAttribute) as? String
+                if subrole == "AXApplicationDialog" || role == "AXDialog" || role == "AXSheet" {
+                    dialogs.append(cur)
+                    continue
+                }
+                if role == "AXWebArea" || role == "AXList" || (role.map(leafRoles.contains) ?? false) {
+                    continue
+                }
+                if (attr(cur, kAXDescriptionAttribute) as? String) == "Sidebar" {
+                    continue
+                }
+            }
+            guard depth < 10 else { continue }
+            for child in children(cur) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return dialogs
     }
 
     private static func isConversationPicker(dialog: AXUIElement, field: AXUIElement) -> Bool {
@@ -1406,21 +1748,34 @@ struct AntigravityAdapter: Sendable {
         return false
     }
 
-    private static func waitForFocusedPicker(of app: AXUIElement, attempts: Int) -> (dialog: AXUIElement, field: AXUIElement)? {
+    private static func waitForHubPicker(in window: AXUIElement, app: AXUIElement,
+                                         attempts: Int, generation: UInt64) -> (dialog: AXUIElement, field: AXUIElement)? {
         for _ in 0..<attempts {
+            guard isCurrent(generation) else { return nil }
             usleep(50_000)
-            if let p = focusedPicker(of: app) { return p }
+            if let pair = hubDialogState(in: window, app: app).pickerPair { return pair }
         }
         return nil
     }
 
-    private static func waitForPickerActivation(app: AXUIElement, window: AXUIElement, title: String) -> Bool {
-        for _ in 0..<4 {
+    private static func waitForPickerActivation(app: AXUIElement, window: AXUIElement,
+                                                conversationId: String, title: String) -> Bool {
+        var closedPolls = 0
+        for _ in 0..<8 {
             usleep(50_000)
-            if windowShowsTitle(window, title: title) { return true }
-            if focusedPicker(of: app) == nil && isFrontmost(app) { return true }
+            if windowShowsConversation(window, id: conversationId, title: title) { return true }
+            if !hubDialogState(in: window, app: app).isPicker {
+                closedPolls += 1
+                if closedPolls >= 3 { return true }
+            }
         }
-        return false
+        return closedPolls > 0
+    }
+
+    private static func closePickerIfOpen(in window: AXUIElement, app: AXUIElement, pid: pid_t) {
+        guard case .picker(_, let field) = hubDialogState(in: window, app: app) else { return }
+        AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        postKey(0x35, flags: [], to: pid)
     }
 
     /// Finds the search input inside Antigravity's picker dialog (`AXComboBox` with non-empty
@@ -1442,14 +1797,18 @@ struct AntigravityAdapter: Sendable {
         return nil
     }
 
-    private static func findHubSearchButton(in w: AXUIElement) -> AXUIElement? {
+    /// Returns Hub `AXWebArea`s in `w`, preferring title-matched Antigravity Hub areas over
+    /// generic localhost fallback areas so embedded browser dev servers cannot masquerade as the Hub.
+    private static func prioritizedHubWebAreas(in w: AXUIElement) -> [AXUIElement] {
         var webAreas: [AXUIElement] = []
         collectWebAreas(in: w, depth: 0, out: &webAreas)
-        // Prefer Hub webAreas (title "Antigravity" / "* - Antigravity", or localhost/127.0.0.1) so we
-        // never traverse embedded guest browser pages.
-        let hubAreas = webAreas.reversed().filter(isHubWebArea)
-        let prioritized = hubAreas.sorted { hubTitleMatch($0) && !hubTitleMatch($1) }
-        for area in prioritized {
+        let titleMatched = webAreas.reversed().filter(hubTitleMatch)
+        if !titleMatched.isEmpty { return titleMatched }
+        return webAreas.reversed().filter(isHubWebArea)
+    }
+
+    private static func findHubSearchButton(in w: AXUIElement) -> AXUIElement? {
+        for area in prioritizedHubWebAreas(in: w) {
             var visited = 0
             if let btn = findButton(in: area, description: "Search Conversations", depth: 0, visited: &visited) {
                 return btn

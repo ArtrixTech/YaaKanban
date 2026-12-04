@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import YaaCore
@@ -271,5 +272,69 @@ import Testing
         #expect(!s.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { true }))
         // Neither old PID nor web server running: gone.
         #expect(s.isGone(isProcessAlive: { _ in false }, isHostAppRunning: { false }))
+    }
+
+    @Test func processUtilDetectsListeningPortAndConnectedPeerPid() throws {
+        // Bind an ephemeral loopback TCP listener inside the test process.
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(bound == 0)
+        #expect(listen(fd, 4) == 0)
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &addrLen)
+            }
+        }
+        #expect(gotName == 0)
+        let port = UInt16(bigEndian: boundAddr.sin_port)
+        #expect(port > 0)
+
+        let me = getpid()
+        #expect(ProcessUtil.listeningLocalPorts(of: me).contains(port))
+        #expect(ProcessUtil.path(of: me)?.isEmpty == false)
+        #expect(ProcessUtil.arguments(of: me)?.isEmpty == false)
+
+        // Connect a short-lived child process to our listener and verify peer discovery.
+        let client = Process()
+        client.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        client.arguments = ["-c", "import socket,sys,time; s=socket.create_connection(('127.0.0.1', \(port))); sys.stdout.write('OK\\n'); sys.stdout.flush(); time.sleep(10)"]
+        let pipe = Pipe()
+        client.standardOutput = pipe
+        client.standardError = FileHandle.nullDevice
+        try client.run()
+        defer {
+            if client.isRunning { client.terminate() }
+            client.waitUntilExit()
+        }
+
+        let connFd = accept(fd, nil, nil)
+        #expect(connFd >= 0)
+        defer { if connFd >= 0 { close(connFd) } }
+        // Wait for child to finish connect() and write OK so its socket is ESTABLISHED.
+        _ = pipe.fileHandleForReading.readData(ofLength: 3)
+
+        let peers = ProcessUtil.tcpPeerPids(connectedToServerPid: me, ports: [port])
+        #expect(peers.contains(client.processIdentifier))
+    }
+
+    @Test func dshWebCommandMatcher() {
+        #expect(ProcessUtil.isDshWebCommand(["node", "/Users/a/.npm-global/bin/dsh", "web"]))
+        #expect(ProcessUtil.isDshWebCommand(["node", "/x/dsh", "--profile", "web", "--port", "3080"]))
+        #expect(!ProcessUtil.isDshWebCommand(["node", "/x/dsh", "headless", "hello"]))
+        #expect(!ProcessUtil.isDshWebCommand(["node", "/x/server.js", "web"]))
     }
 }

@@ -1,8 +1,23 @@
 # Devlog
 
+## fix(deepseek): focus the browser connected to dsh web instead of Terminal
+
+`PENDING` | 2026-12-05
+
+- **Changes**:
+  - Added pure-`libproc` TCP socket discovery helpers in `Sources/YaaCore/ProcessUtil.swift` (`path(of:)`, `arguments(of:)`, `tcpSockets(of:)`, `listeningLocalPorts(of:)`, `tcpPeerPids(connectedToServerPid:ports:)`, `findListeningDshWeb()`) to discover `dsh web`'s local listening port and pinpoint whichever browser currently holds an `ESTABLISHED` connection to it (Dia, Chrome, Arc, Safari/`WebKit.Networking`, Firefox, Zen, Brave, Edge, Vivaldi, Comet, PWAs, or any other browser) without requiring Automation/Accessibility permissions or `runtime.json`.
+  - Updated `DeepSeekRuntime.hasLiveWebServer` (`Sources/YaaCore/DeepSeekIndex.swift`) with a 2 s TTL fallback to `ProcessUtil.findListeningDshWeb()` when `runtime.json` is absent.
+  - Added `FocusWatcher.automationStatus` (`Sources/YaaKanban/FocusWatcher.swift`).
+  - Reworked `TerminalJumper.jumpDeepSeek` (`Sources/YaaKanban/TerminalJumper.swift`): never falls through to Terminal for a `dsh web` session; resolves the live connected browser(s) via TCP peer sockets; fixes AppleScript `.sdef` dictionary compilation by interpolating allowlisted literal bundle IDs (`tell application id "<bundleId>"`); adds dedicated Dia tab switching (`focus t` across `tabs of w` and `profiles of w -> tabs of prof` per `Dia.sdef`) and Arc `spaces of w` traversal; prioritizes already-allowed AppleScript -> AX window raise on connected browser (0 prompts when active tab) -> one-time Automation consent for that single connected browser only when buried in a background tab -> bringing that exact connected browser forward; opens `dsh web` in the default browser only when no browser tab is connected.
+  - Added `processUtilDetectsListeningPortAndConnectedPeerPid` and `dshWebCommandMatcher` tests in `Tests/YaaCoreTests/DeepSeekIndexTests.swift`.
+- **Reason**: Clicking a DeepSeek card before updating the plugin (no `runtime.json`) fell through to Terminal (`hostApp(of: agentPid)`). In addition, `tell application id bid` (variable) failed to compile browser-specific AppleScript terms (`active tab index`, `focus`, `profiles`) at runtime, Dia was misclassified as Chromium (`Dia.sdef` uses `focus t` and read-only `window.index`), and there was no way to locate whichever non-default browser (e.g. Dia) actually had `dsh web` open without pre-granted Automation permission.
+- **User feedback**: "你现在打开的话只会给我打开 Terminal 这个有点离谱啊。打开 Terminal 有啥用呢？我最后还是要打开界面啊。当然这人家设计的有点麻烦，就它最终这个浏览器在哪里打开都行，这怎么办呢？想想办法"
+- **Process**: Verified live `dsh web` (PID `71348`, `127.0.0.1:3080`) and connected `Dia` NetworkService helper (PID `17317` -> `Dia.app` PID `17185`) via `libproc` in ~7.2 ms; inspected `/Applications/Dia.app/Contents/Resources/Dia.sdef` and compile-verified Dia, Chrome, and Safari AppleScripts with `osacompile`. Verified `script -q /dev/null make test` (289/289 tests passing), `make l10n` (525 keys / 0 problems), and `make install`.
+- **Result**: Clicking a DeepSeek card now pinpoints and raises the exact browser hosting `dsh web` (switching directly to its tab when scriptable) even before updating the plugin or when using any non-default browser, and only opens a new tab in the default browser when no `dsh web` tab is open.
+
 ## fix(deepseek): native Cordis plugin onboarding, session metadata, and web jump
 
-`PENDING` | 2026-12-04
+`5cbc898` | 2026-12-04
 
 - **Changes**:
   - **One-click native Cordis plugin (`I1`, `I2`)**: Replaced the legacy `yaakanban-dsh` bundle + manual `dsh plugin --profile web add file:...` approval workflow in `Sources/YaaIntegrations/DeepSeek.swift` with a single-file Cordis plugin at `~/.dsh/yaakanban/plugin.mjs` registered via a marked YAML block in `~/.dsh/cordis.patch.yml` (loaded across all `dsh` profiles and hot-reloaded by `dsh-hmr`). Added safe YAML sequence validation (`---`, column-0 `- `, refusing `...` / indented lists / CRLF / unmatched markers, preserving symlinks as `[]\n` on uninstall), legacy bundle auto-migration + `dsh plugin remove yaakanban-dsh` best-effort cleanup (`Sources/yaak/main.swift`, 20 s per-profile timeout), and `FileChange.backup = false` (`Sources/YaaIntegrations/Integration.swift`) so uninstalling `runtime.json` never creates a `.yaak.bak` copy of web launch tokens.
