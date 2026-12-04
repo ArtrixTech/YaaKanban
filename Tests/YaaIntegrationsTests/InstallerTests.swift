@@ -365,33 +365,122 @@ private func json(_ url: URL) throws -> [String: Any] {
         #expect(i.pendingSteps(home: h).isEmpty)
     }
 
-    @Test func deepseekBundleAndProfiles() throws {
+    @Test func deepseekNativePluginAndHomePatch() throws {
         let h = try home([".dsh/profiles/web"])
         let i = DeepSeekIntegration()
         #expect(i.status(home: h) == .notInstalled)
-        try Installer.apply(try i.plan(install: true, home: h, yaak: yaak))
-        let dir = h.appendingPathComponent(".dsh/yaakanban")
-        let pkg = try json(dir.appendingPathComponent("bundle/package.json"))
-        #expect((pkg["dsh"] as? [String: Any]) != nil)
-        #expect(((pkg["dependencies"] as! [String: Any])["@deepseek-ai/dsh-hooks-claude-code"] as? String) == DeepSeekIntegration.fallbackVersion)
-        let patch = try String(contentsOf: dir.appendingPathComponent("bundle/cordis.patch.yml"), encoding: .utf8)
-        #expect(patch.contains("configPath: \"\(dir.path)/hooks.json\""))
-        let hooks = try json(dir.appendingPathComponent("hooks.json"))["hooks"] as! [String: Any]
-        #expect(Set(hooks.keys) == Set(DeepSeekIntegration.events))
-        #expect(i.status(home: h, yaak: yaak) == .needsAuthorization)
-        #expect(i.pendingSteps(home: h)[0].contains("file:\(dir.path)/bundle"))
 
+        // Fresh install: native Cordis plugin + home cordis.patch.yml, zero pending steps.
+        try Installer.apply(try i.plan(install: true, home: h, yaak: yaak))
+        let plugin = h.appendingPathComponent(".dsh/yaakanban/plugin.mjs")
+        let patch = h.appendingPathComponent(".dsh/cordis.patch.yml")
+        let pluginSrc = try String(contentsOf: plugin, encoding: .utf8)
+        #expect(pluginSrc.contains("managed by YaaKanban"))
+        #expect(pluginSrc.contains(yaak))
+        let patchSrc = try String(contentsOf: patch, encoding: .utf8)
+        #expect(patchSrc.contains("# >>> yaakanban"))
+        #expect(patchSrc.contains("# <<< yaakanban"))
+        #expect(patchSrc.contains("file://\(plugin.path)"))
+        #expect(i.status(home: h, yaak: yaak) == .installed)
+        #expect(i.pendingSteps(home: h).isEmpty)
+        // Idempotent reinstall produces no changes.
+        #expect(try i.plan(install: true, home: h, yaak: yaak).isEmpty)
+
+        // Uninstall removes plugin.mjs, runtime.json (without leaving a .yaak.bak copy of tokens), and deletes cordis.patch.yml when empty.
+        let rt = h.appendingPathComponent(".dsh/yaakanban/runtime.json")
+        try #"{"instances":{"1":{"authenticatedUrl":"http://127.0.0.1:3080/?token=secret"}}}"#.write(to: rt, atomically: true, encoding: .utf8)
+        try Installer.apply(try i.plan(install: false, home: h, yaak: yaak))
+        #expect(!FileManager.default.fileExists(atPath: plugin.path))
+        #expect(!FileManager.default.fileExists(atPath: patch.path))
+        #expect(!FileManager.default.fileExists(atPath: rt.path))
+        #expect(!FileManager.default.fileExists(atPath: rt.path + ".yaak.bak"))
+        #expect(i.status(home: h) == .notInstalled)
+    }
+
+    @Test func deepseekHomePatchPreservesUserEntriesAndValidatesYAML() throws {
+        let h = try home([".dsh"])
+        let i = DeepSeekIntegration()
+        let patch = h.appendingPathComponent(".dsh/cordis.patch.yml")
+
+        // Existing `[]` with comment: replaced on install, idempotent on re-plan, restored to `[]` on uninstall.
+        try "# user comment\n[]\n".write(to: patch, atomically: true, encoding: .utf8)
+        try Installer.apply(try i.plan(install: true, home: h, yaak: yaak))
+        let afterEmpty = try String(contentsOf: patch, encoding: .utf8)
+        #expect(afterEmpty.hasPrefix("# user comment\n# >>> yaakanban\n"))
+        #expect(!afterEmpty.contains("[]"))
+        #expect(try i.plan(install: true, home: h, yaak: yaak).isEmpty)
+        try Installer.apply(try i.plan(install: false, home: h, yaak: yaak))
+        #expect(try String(contentsOf: patch, encoding: .utf8) == "# user comment\n[]\n")
+
+        // Existing user YAML entries (including a leading `---` document marker) are preserved across install and uninstall.
+        let userYaml = "---\n- id: custom-row\n  disabled: true\n"
+        try userYaml.write(to: patch, atomically: true, encoding: .utf8)
+        try Installer.apply(try i.plan(install: true, home: h, yaak: yaak))
+        let merged = try String(contentsOf: patch, encoding: .utf8)
+        #expect(merged.hasPrefix(userYaml))
+        #expect(merged.contains("# >>> yaakanban"))
+        #expect(try i.plan(install: true, home: h, yaak: yaak).isEmpty)
+        try Installer.apply(try i.plan(install: false, home: h, yaak: yaak))
+        #expect(try String(contentsOf: patch, encoding: .utf8) == userYaml)
+
+        // Symlinked dotfiles patch file stays intact (written to `[]` on uninstall instead of unlinking the symlink).
+        try FileManager.default.removeItem(at: patch)
+        let target = h.appendingPathComponent("dotfiles-cordis.patch.yml")
+        try "[]\n".write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: patch, withDestinationURL: target)
+        try Installer.apply(try i.plan(install: true, home: h, yaak: yaak))
+        #expect(try String(contentsOf: target, encoding: .utf8).contains("# >>> yaakanban"))
+        try Installer.apply(try i.plan(install: false, home: h, yaak: yaak))
+        let linkAttr = try FileManager.default.attributesOfItem(atPath: patch.path)
+        #expect((linkAttr[.type] as? FileAttributeType) == .typeSymbolicLink)
+        #expect(try String(contentsOf: target, encoding: .utf8) == "[]\n")
+        try FileManager.default.removeItem(at: patch)
+
+        // Non-sequence YAML, indented sequence, document-end `...`, CRLF, and unmatched markers are refused.
+        try "foo: bar\n".write(to: patch, atomically: true, encoding: .utf8)
+        #expect(throws: IntegrationError.self) { try i.plan(install: true, home: h, yaak: yaak) }
+        try "  - id: a\n".write(to: patch, atomically: true, encoding: .utf8)
+        #expect(throws: IntegrationError.self) { try i.plan(install: true, home: h, yaak: yaak) }
+        try "- id: a\n...\n".write(to: patch, atomically: true, encoding: .utf8)
+        #expect(throws: IntegrationError.self) { try i.plan(install: true, home: h, yaak: yaak) }
+        try "- id: a\r\n".write(to: patch, atomically: true, encoding: .utf8)
+        #expect(throws: IntegrationError.self) { try i.plan(install: true, home: h, yaak: yaak) }
+        try "# >>> yaakanban\n- id: a\n".write(to: patch, atomically: true, encoding: .utf8)
+        #expect(throws: IntegrationError.self) { try i.plan(install: true, home: h, yaak: yaak) }
+    }
+
+    @Test func deepseekMigratesLegacyBundle() throws {
+        let h = try home([".dsh/profiles/web", ".dsh/yaakanban/bundle"])
+        let i = DeepSeekIntegration()
+        let dir = h.appendingPathComponent(".dsh/yaakanban")
+        let hooks = dir.appendingPathComponent("hooks.json")
+        let bundlePkg = dir.appendingPathComponent("bundle/package.json")
+        let bundlePatch = dir.appendingPathComponent("bundle/cordis.patch.yml")
+        try #"{"hooks":{"Stop":[{"hooks":[{"_yaakanban":true,"command":"yaak hook deepseek Stop","type":"command"}]}]}}"#
+            .write(to: hooks, atomically: true, encoding: .utf8)
+        try #"{"name":"yaakanban-dsh","description":"managed by YaaKanban"}"#
+            .write(to: bundlePkg, atomically: true, encoding: .utf8)
+        try "# managed by YaaKanban\n- insert:\n    - id: yaakanban-hooks\n"
+            .write(to: bundlePatch, atomically: true, encoding: .utf8)
         let profile = h.appendingPathComponent(".dsh/profiles/web/package.json")
         try #"{"dependencies":{"yaakanban-dsh":"file:/x"}}"#.write(to: profile, atomically: true, encoding: .utf8)
-        #expect(i.status(home: h, yaak: yaak) == .installed)
-        // The profile still depends on the bundle: uninstall says how to detach it first.
-        #expect(throws: IntegrationError.self) { try i.plan(install: false, home: h, yaak: yaak) }
-        try #"{"dependencies":{}}"#.write(to: profile, atomically: true, encoding: .utf8)
 
+        // Legacy install reports outdated (update available), never needsAuthorization.
+        #expect(i.status(home: h, yaak: yaak) == .outdated)
+        #expect(i.pendingSteps(home: h).isEmpty)
+
+        // Updating removes hooks.json, installs native plugin + home patch, and neutralizes bundle patch to `[]`.
+        try Installer.apply(try i.plan(install: true, home: h, yaak: yaak))
+        #expect(!FileManager.default.fileExists(atPath: hooks.path))
+        #expect(FileManager.default.fileExists(atPath: bundlePkg.path))
+        #expect(try String(contentsOf: bundlePatch, encoding: .utf8).contains("[]"))
+        #expect(i.status(home: h, yaak: yaak) == .installed)
+
+        // Once profile no longer depends on the legacy bundle, uninstall removes the bundle files too.
+        try #"{"dependencies":{}}"#.write(to: profile, atomically: true, encoding: .utf8)
         try Installer.apply(try i.plan(install: false, home: h, yaak: yaak))
-        for f in ["hooks.json", "bundle/package.json", "bundle/cordis.patch.yml"] {
-            #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(f).path))
-        }
+        #expect(!FileManager.default.fileExists(atPath: bundlePkg.path))
+        #expect(!FileManager.default.fileExists(atPath: bundlePatch.path))
         #expect(i.status(home: h) == .notInstalled)
     }
 

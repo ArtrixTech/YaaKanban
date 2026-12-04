@@ -310,6 +310,9 @@ public struct AgentEvent: Equatable, Sendable {
         case parked(jobId: String)
         /// Incremental token usage reported directly by a hook (e.g. Cursor's `stop` payload).
         case usageDelta(input: Int, output: Int, cacheRead: Int, cacheWrite: Int)
+        /// Live assistant text emitted mid-turn (e.g. DeepSeek dsh `assistant/message`) so cards
+        /// show current progress instead of bare "Thinking…".
+        case replyPreview(String)
     }
 
     public var agent: AgentKind
@@ -588,6 +591,11 @@ public struct SessionState: Codable, Equatable, Identifiable, Sendable {
         if status == .ended { return true }
         if isAntigravityApp || isCodexApp {
             return !isHostAppRunning()
+        }
+        // DeepSeek dsh web sessions outlive individual server PIDs across restarts whenever a live
+        // `dsh web` server (or Desktop app) is running.
+        if agent == .deepseek, isHostAppRunning() {
+            return false
         }
         return agentPid.map { !isProcessAlive($0) } ?? false
     }

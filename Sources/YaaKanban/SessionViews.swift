@@ -541,8 +541,9 @@ func compactCount(_ n: Int) -> String {
 }
 
 extension SessionState {
-    /// Tool calls: the transcript's count when known, else what hooks reported.
-    var toolCallCount: Int { usage?.toolCalls ?? turns.reduce(0) { $0 + $1.toolCount } }
+    /// Tool calls: the larger of the transcript tally and what hooks reported (so sessions whose
+    /// `usage` carries only token counts still show hook-counted tool calls).
+    var toolCallCount: Int { max(usage?.toolCalls ?? 0, turns.reduce(0) { $0 + $1.toolCount }) }
 }
 
 /// Card-sized stats: tool calls and tokens, when there are any.

@@ -73,10 +73,7 @@
 /* Cline.swift */
 "Cline's hooks in VS Code follow its “Enable Hooks” switch (on by default). Cline has no permission-request hook, so approvals still happen in Cline. A task that errors in VS Code fires no hook, so its card ends only when stuck detection kicks in." = "Die Hooks von Cline in VS Code folgen dem Schalter „Enable Hooks“ (standardmäßig an). Cline hat keinen Hook für Berechtigungsanfragen, Freigaben erfolgen also weiterhin in Cline. Eine Aufgabe, die in VS Code mit einem Fehler abbricht, löst keinen Hook aus. Ihre Karte endet erst, wenn die Hänger-Erkennung greift.";
 /* DeepSeek.swift */
-"dsh hooks are an experimental interface: no approvals, no session-end event, and no transcript." = "dsh-Hooks sind eine experimentelle Schnittstelle: keine Freigaben, kein Ereignis zum Sitzungsende und kein Transkript.";
-"In a terminal, run: dsh plugin --profile web add file:%@" = "Führe im Terminal aus: dsh plugin --profile web add file:%@";
-"For another profile, replace web with its name (headless, acp…); add it once for each profile you use." = "Ersetze web für ein anderes Profil durch dessen Namen (headless, acp …). Füge es einmal für jedes genutzte Profil hinzu.";
-"Restart dsh, then come back here." = "Starte dsh neu, komm dann hierher zurück.";
+"Running dsh web sessions pick up the plugin automatically. Approvals are notify-only." = "Laufende dsh-web-Sitzungen laden das Plugin automatisch. Freigaben sind nur Benachrichtigungen.";
 /* Hermes.swift */
 "Before Hermes first runs a new hook, it asks you in the terminal to allow each one." = "Bevor Hermes einen neuen Hook zum ersten Mal ausführt, fragt es dich im Terminal, ob du ihn erlaubst.";
 "Run hermes once in a terminal." = "Führe hermes einmal im Terminal aus.";
@@ -363,6 +360,8 @@
 "Needs your input" = "Braucht deine Eingabe";
 "No progress" = "Kein Fortschritt";
 "Agent asked a question" = "Agent hat eine Frage gestellt";
+"Plan ready for review" = "Plan bereit zur Prüfung";
+"Review plan: %@" = "Plan prüfen: %@";
 
 /* Names */
 "YaaKanban" = "YaaKanban";
@@ -570,3 +569,5 @@
 "No sessions yet" = "Noch keine Sitzungen";
 "1 session · %lld active" = "1 Sitzung · %lld aktiv";
 "%lld sessions · %lld active" = "%lld Sitzungen · %lld aktiv";
+"Run `dsh web` to reopen this session in your browser." = "Führe `dsh web` aus, um diese Sitzung wieder im Browser zu öffnen.";
+"Copy `dsh web`" = "`dsh web` kopieren";

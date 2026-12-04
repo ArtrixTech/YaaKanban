@@ -26,6 +26,9 @@ struct TerminalJumper {
         if s.isAntigravityApp, let outcome = jumpAntigravity(to: s, target: antigravityTarget) {
             return outcome
         }
+        if s.agent == .deepseek, let outcome = jumpDeepSeek(to: s) {
+            return outcome
+        }
         if let t = s.terminal, t.isWave, let wave = NSRunningApplication.runningApplications(withBundleIdentifier: Self.waveBundleId).first {
             let tabs = settings.waveTabSwitching && t.waveTabId != nil && AXIsProcessTrusted()
             WaveAdapter(terminal: t, switchTabs: tabs).jump(app: wave)
@@ -61,7 +64,7 @@ struct TerminalJumper {
             } else if app.bundleIdentifier == Self.waveBundleId {
                 app.bringForward()
             } else {
-                app.activate()
+                app.bringForward()
                 copyContext(s)
             }
             return .activated(app.localizedName ?? "")
@@ -142,6 +145,9 @@ struct TerminalJumper {
     private func needsAccessibility(_ s: SessionState) -> Bool {
         if s.isAntigravityApp {
             return Self.antigravityRunningApp(for: s) != nil
+        }
+        if s.agent == .deepseek, DeepSeekRuntime.instance(forPid: s.agentPid) != nil || Self.deepseekDesktopRunningApp() != nil {
+            return false
         }
         if let t = s.terminal, t.isWave {
             return settings.waveTabSwitching && t.waveTabId != nil
@@ -297,11 +303,263 @@ struct TerminalJumper {
             }
     }
 
-    /// Whether the persistent desktop app hosting `s` (Antigravity App/IDE or Codex App) is currently running.
+    /// Whether the persistent desktop app or web server hosting `s` is currently running.
     static func hostDesktopAppRunning(for s: SessionState) -> Bool {
         if s.isAntigravityApp { return antigravityRunningApp(for: s) != nil }
         if s.isCodexApp { return codexRunningApp(for: s) != nil }
+        if s.agent == .deepseek { return DeepSeekRuntime.hasLiveWebServer() || deepseekDesktopRunningApp() != nil }
         return false
+    }
+
+    // MARK: DeepSeek Harness (`dsh`)
+
+    /// Chromium browsers that share AppleScript `windows -> tabs -> URL` + `active tab index`.
+    private static let chromiumBrowserIds: [String] = [
+        "com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac",
+        "com.vivaldi.Vivaldi", "ai.perplexity.comet", "company.thebrowser.dia",
+    ]
+    private static let arcBrowserId = "company.thebrowser.Browser"
+    private static let safariBrowserId = "com.apple.Safari"
+
+    /// Known browser bundle identifiers eligible for DeepSeek Harness AX window matching.
+    private static let deepseekHostBrowserIds: Set<String> = Set(chromiumBrowserIds + [
+        arcBrowserId, safariBrowserId,
+        "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly",
+        "app.zen-browser.zen", "com.kagi.kagimacOS", "com.operasoftware.Opera",
+        "com.operasoftware.OperaGX", "com.sigmaos.sigmaos.macos",
+        "com.google.Chrome.canary", "com.google.Chrome.beta",
+        "com.apple.SafariTechnologyPreview",
+    ])
+    private static let deepseekBrowserPWAPrefixes: [String] = [
+        "com.google.Chrome.app.", "com.brave.Browser.app.",
+        "com.microsoft.edgemac.app.", "com.vivaldi.Vivaldi.app.",
+        "com.apple.Safari.WebApp.",
+    ]
+
+    static func isDeepSeekHostBrowser(_ app: NSRunningApplication) -> Bool {
+        guard let bid = app.bundleIdentifier else { return false }
+        return deepseekHostBrowserIds.contains(bid)
+            || deepseekBrowserPWAPrefixes.contains { bid.hasPrefix($0) }
+    }
+
+    /// DeepSeek Harness Desktop app if running.
+    static func deepseekDesktopRunningApp() -> NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first { app in
+            guard !app.isTerminated, app.activationPolicy == .regular else { return false }
+            let name = app.localizedName?.lowercased() ?? ""
+            let bid = app.bundleIdentifier?.lowercased() ?? ""
+            return name.contains("deepseek harness") || bid.contains("deepseek.harness") || bid.contains("deepseek-harness")
+        }
+    }
+
+    /// Focuses DeepSeek Harness: Desktop app if running in desktop profile, else an already-open
+    /// browser tab/window serving `dsh web` (avoiding duplicate tabs), else opens the authenticated
+    /// `dsh web` URL in the default browser.
+    private func jumpDeepSeek(to s: SessionState) -> Outcome? {
+        let instance = DeepSeekRuntime.instance(forPid: s.agentPid, useCache: false)
+        if instance?.profile == "desktop", let app = Self.deepseekDesktopRunningApp() {
+            app.bringForward()
+            return .activated(app.localizedName ?? "DeepSeek")
+        }
+        if let instance, let openURL = instance.openURL {
+            let origins = DeepSeekRuntime.matchingOrigins(for: instance.webUrl)
+            let preferredTitle = s.peek?.title ?? s.title
+            let candidates = Self.runningScriptableBrowsers()
+            if candidates.isEmpty {
+                if let app = Self.raiseDeepSeekBrowserWindow(preferredTitle: preferredTitle) {
+                    return .activated(app.localizedName ?? "DeepSeek")
+                }
+                NSWorkspace.shared.open(openURL)
+                return .activated("DeepSeek")
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                // Check Automation permission off the main thread so AEDeterminePermissionToAutomateTarget never stalls UI.
+                let authorized = candidates.filter { FocusWatcher.automationAllowed($0.bundleId) }
+                let matchedBundle = Self.focusBrowserTab(origins: origins, browsers: authorized)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        if let bid = matchedBundle,
+                           let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first(where: { !$0.isTerminated }) {
+                            app.bringForward()
+                            return
+                        }
+                        if Self.raiseDeepSeekBrowserWindow(preferredTitle: preferredTitle) != nil {
+                            return
+                        }
+                        NSWorkspace.shared.open(openURL)
+                    }
+                }
+            }
+            return .activated("DeepSeek")
+        }
+        // Fallback when `runtime.json` has not been written yet (e.g. before HMR attaches):
+        // still focus Desktop app or an open browser window titled "DeepSeek Harness".
+        if let app = Self.deepseekDesktopRunningApp() {
+            app.bringForward()
+            return .activated(app.localizedName ?? "DeepSeek")
+        }
+        if let app = Self.raiseDeepSeekBrowserWindow(preferredTitle: s.peek?.title ?? s.title) {
+            return .activated(app.localizedName ?? "DeepSeek")
+        }
+        return nil
+    }
+
+    /// Running browsers that support AppleScript tab lookup (checked for Automation permission off-main).
+    private static func runningScriptableBrowsers() -> [(bundleId: String, kind: String)] {
+        let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.isTerminated ? nil : $0.bundleIdentifier })
+        var out: [(String, String)] = []
+        for bid in chromiumBrowserIds where running.contains(bid) {
+            out.append((bid, "chromium"))
+        }
+        if running.contains(arcBrowserId) { out.append((arcBrowserId, "arc")) }
+        if running.contains(safariBrowserId) { out.append((safariBrowserId, "safari")) }
+        return out
+    }
+
+    /// Runs AppleScript off the main thread (2 s timeout per browser) to select a tab whose URL matches `origins`.
+    nonisolated private static func focusBrowserTab(origins: [String], browsers: [(bundleId: String, kind: String)]) -> String? {
+        guard !origins.isEmpty else { return nil }
+        for (bid, kind) in browsers {
+            let script: String
+            let argv: [String]
+            switch kind {
+            case "safari":
+                script = """
+                on run argv
+                    tell application id "com.apple.Safari"
+                        repeat with w in windows
+                            repeat with t in tabs of w
+                                try
+                                    set u to URL of t
+                                    if u is not missing value then
+                                        repeat with p in argv
+                                            if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                                set current tab of w to t
+                                                set index of w to 1
+                                                return "FOUND"
+                                            end if
+                                        end repeat
+                                    end if
+                                end try
+                            end repeat
+                        end repeat
+                    end tell
+                    return "NONE"
+                end run
+                """
+                argv = origins
+            case "arc":
+                script = """
+                on run argv
+                    set bid to item 1 of argv
+                    set prefs to items 2 thru -1 of argv
+                    tell application id bid
+                        repeat with w in windows
+                            repeat with t in tabs of w
+                                try
+                                    set u to URL of t
+                                    if u is not missing value then
+                                        repeat with p in prefs
+                                            if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                                tell t to select
+                                                set index of w to 1
+                                                return "FOUND"
+                                            end if
+                                        end repeat
+                                    end if
+                                end try
+                            end repeat
+                        end repeat
+                    end tell
+                    return "NONE"
+                end run
+                """
+                argv = [bid] + origins
+            default:
+                script = """
+                on run argv
+                    set bid to item 1 of argv
+                    set prefs to items 2 thru -1 of argv
+                    tell application id bid
+                        repeat with w in windows
+                            set tabIdx to 0
+                            repeat with t in tabs of w
+                                set tabIdx to tabIdx + 1
+                                try
+                                    set u to URL of t
+                                    if u is not missing value then
+                                        repeat with p in prefs
+                                            if u is p or u starts with (p & "/") or u starts with (p & "?") or u starts with (p & "#") then
+                                                set active tab index of w to tabIdx
+                                                set index of w to 1
+                                                return "FOUND"
+                                            end if
+                                        end repeat
+                                    end if
+                                end try
+                            end repeat
+                        end repeat
+                    end tell
+                    return "NONE"
+                end run
+                """
+                argv = [bid] + origins
+            }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", script, "--"] + argv
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = FileHandle.nullDevice
+            if (try? p.run()) != nil {
+                let timer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: timer)
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                timer.cancel()
+                if p.terminationStatus == 0,
+                   String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "FOUND" {
+                    return bid
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Uses Accessibility (when already granted) to raise an open browser or PWA window whose title
+    /// shows DeepSeek Harness (`<title> — DeepSeek Harness` or `DeepSeek Harness`).
+    private static func raiseDeepSeekBrowserWindow(preferredTitle: String?) -> NSRunningApplication? {
+        guard AXIsProcessTrusted() else { return nil }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let wanted = preferredTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var fallback: (app: NSRunningApplication, window: AXUIElement)?
+        for app in NSWorkspace.shared.runningApplications
+            where !app.isTerminated && app.activationPolicy == .regular
+                  && app.processIdentifier != selfPid && isDeepSeekHostBrowser(app) {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            var v: AnyObject?
+            guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &v) == .success,
+                  let windows = v as? [AXUIElement] else { continue }
+            for w in windows {
+                var t: AnyObject?
+                guard AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t) == .success,
+                      let title = t as? String, title.contains("DeepSeek Harness") else { continue }
+                if !wanted.isEmpty && title.contains(wanted) {
+                    AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                    AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    app.bringForward()
+                    return app
+                }
+                if fallback == nil { fallback = (app, w) }
+            }
+        }
+        if let hit = fallback {
+            AXUIElementPerformAction(hit.window, kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(hit.window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            hit.app.bringForward()
+            return hit.app
+        }
+        return nil
     }
 
     static func antigravityAppURL(for s: SessionState) -> URL? {

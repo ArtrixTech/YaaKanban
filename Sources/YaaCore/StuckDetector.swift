@@ -56,9 +56,23 @@ public enum StuckDetector {
             }
             let reason: String?
             let waited = s.runningTools.filter { !leftBehind($0, in: s) }
+            if !processGone, s.status == .stuck,
+               let ask = waited.last(where: { $0.subagentId == nil && Normalizer.askTools.contains($0.name.lowercased()) }),
+               s.lastEventAt <= ask.startedAt {
+                // Heal a previously stored `.stuck` session whose top-level tool is an interactive
+                // question or plan-review gate (e.g. `exit_plan_mode`). Never re-enter `.needsInput`
+                // from `.running` once the session has moved past `ask.startedAt`.
+                out.status = .needsInput
+                out.stuckReason = nil
+                out.needsInputMessage = Normalizer.askText(JSONValue.parse(Data(ask.input.utf8)) ?? .null, tool: ask.name)
+                let askedAt = max(ask.startedAt, s.lastEventAt)
+                out.needsInputSince = ask.startedAt
+                out.inputRequestedAt = askedAt
+                return out
+            }
             if processGone {
                 reason = String(localized: "Process exited")
-            } else if let t = waited.first(where: { !isBackground($0) && now.timeIntervalSince($0.startedAt) > config.toolDuration }) {
+            } else if let t = waited.first(where: { !isBackground($0) && !Normalizer.askTools.contains($0.name.lowercased()) && now.timeIntervalSince($0.startedAt) > config.toolDuration }) {
                 reason = String(localized: "\(t.name) has been running for \(minutes(now.timeIntervalSince(t.startedAt))) min")
             } else if s.hooked, waited.isEmpty, s.subagents.isEmpty || s.awaitsBackground, !heldByLiveAgent(s),
                       now.timeIntervalSince(s.lastEventAt) > config.silence {

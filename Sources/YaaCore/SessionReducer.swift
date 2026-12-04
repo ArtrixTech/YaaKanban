@@ -312,7 +312,17 @@ public enum SessionReducer {
             u.output += max(0, output)
             u.cacheRead += max(0, cacheRead)
             u.cacheWrite += max(0, cacheWrite)
+            let stepContext = max(0, input) + max(0, cacheRead) + max(0, cacheWrite)
+            if stepContext > 0, s.agent == .deepseek { u.context = stepContext }
             s.usage = u
+
+        case .replyPreview(let text):
+            if isBeforeLastTurn(s, e.at) { break }
+            if let clipped = TranscriptPeek.clip(text) {
+                var peek = s.peek ?? TranscriptPeek()
+                peek.lastReply = clipped
+                s.peek = peek
+            }
 
         case .statusSnapshot, .titleChanged, .parked, .interruptSeen:
             break

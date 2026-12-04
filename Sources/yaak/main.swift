@@ -293,6 +293,9 @@ func runInstall(_ install: Bool) -> Never {
                 print("\(i.agent.rawValue): would\n" + Installer.describe(changes))
             } else {
                 try Installer.apply(changes)
+                if i.agent == .deepseek {
+                    DeepSeekIntegration.cleanupLegacyBundleProfiles(home: home)
+                }
                 print("\(i.agent.rawValue): \(install ? "installed" : "uninstalled")")
                 if install, let note = i.postInstallNote { print("  note: \(note)") }
                 if install { printSteps(i.pendingSteps(home: home, in: .terminal)) }

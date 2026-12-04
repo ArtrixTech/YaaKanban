@@ -30,6 +30,7 @@ final class AppModel {
     @ObservationIgnored private let scanner = ClaudeSessionScanner()
     @ObservationIgnored private let antigravityIndex = AntigravityIndex()
     @ObservationIgnored private let cursorIndex = CursorIndex()
+    @ObservationIgnored private let deepseekIndex = DeepSeekIndex()
     /// Opt-in anonymous daily reports (off unless the user turned them on).
     let telemetry: TelemetryReporter
     let updater = Updater()
@@ -350,7 +351,8 @@ final class AppModel {
         // Common modes: keep going while a dialog or menu is open.
         for t in timers { RunLoop.main.add(t, forMode: .common) }
         let recentCursorKeys = sorted(sessions.values.filter { $0.agent == .cursor }).prefix(20).map(\.id)
-        scan(extraCursorKeys: recentCursorKeys)
+        let recentDeepSeekKeys = sorted(sessions.values.filter { $0.agent == .deepseek }).prefix(20).map(\.id)
+        scan(extraCursorKeys: recentCursorKeys, extraDeepSeekKeys: recentDeepSeekKeys)
 
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -676,6 +678,10 @@ final class AppModel {
         defer { checkIntegrations() }
         do {
             try Installer.apply(try i.plan(install: install, home: Paths.home(), yaak: Self.yaakPath))
+            if i.agent == .deepseek {
+                let home = Paths.home()
+                DispatchQueue.global(qos: .utility).async { DeepSeekIntegration.cleanupLegacyBundleProfiles(home: home) }
+            }
             telemetry.count(install ? .integrationInstall : .integrationUninstall)
             return !install ? String(localized: "\(name) uninstalled.")
                 : i.pendingSteps(home: Paths.home()).isEmpty ? String(localized: "\(name) installed. Sessions you start from now on report to YaaKanban; restart ones already running.")
@@ -852,6 +858,10 @@ final class AppModel {
                 syncCursorMetadata(for: [key])
             }
         }
+        if env.agent == .deepseek, let key,
+           ["session_start", "prompt", "turn_end", "title", "SessionStart", "UserPromptSubmit", "Stop"].contains(env.event) {
+            syncDeepSeekMetadata(for: [key])
+        }
         return key
     }
 
@@ -1003,7 +1013,7 @@ final class AppModel {
         }
     }
 
-    private func scan(extraCursorKeys: [String] = []) {
+    private func scan(extraCursorKeys: [String] = [], extraDeepSeekKeys: [String] = []) {
         // A hook that missed its send deadline while the app was busy spooled its event; it is
         // still news a few seconds on, so it alerts like a live one.
         telemetry.count(.spoolReplay, by: Wire.drainSpool(paths: paths) { ingest($0.envelope, alert: true) })
@@ -1019,6 +1029,7 @@ final class AppModel {
         // Titles for every live session; for unhooked ones also the latest prompt and reply.
         var transcripts: [(key: String, agent: AgentKind, url: URL, at: Date)] = []
         var cursorKeys = extraCursorKeys
+        var deepseekKeys = extraDeepSeekKeys
         let now = Date()
         for s in activeSessions {
             switch s.agent {
@@ -1028,6 +1039,10 @@ final class AppModel {
                 if let url = scanner.changedTranscript(s) { transcripts.append((s.id, s.agent, url, s.lastEventAt)) }
                 if s.status != .idle || s.peek?.title == nil || now.timeIntervalSince(s.lastEventAt) < 600 {
                     cursorKeys.append(s.id)
+                }
+            case .deepseek:
+                if s.status != .idle || s.peek?.title == nil || s.usage == nil || now.timeIntervalSince(s.lastEventAt) < 600 {
+                    deepseekKeys.append(s.id)
                 }
             case .codex:
                 if let t = scanner.codexTitle(s.sessionId), t != s.peek?.title {
@@ -1039,6 +1054,7 @@ final class AppModel {
             }
         }
         if !cursorKeys.isEmpty { syncCursorMetadata(for: cursorKeys) }
+        if !deepseekKeys.isEmpty { syncDeepSeekMetadata(for: deepseekKeys) }
         // Up to 512 KB of JSON lines each: read and parsed in the background.
         if !transcripts.isEmpty {
             peekQueue.async { [weak self] in
@@ -1519,6 +1535,127 @@ final class AppModel {
         }
     }
 
+    @ObservationIgnored private var deepseekSyncInFlight = false
+    @ObservationIgnored private var pendingDeepSeekSyncKeys: Set<String> = []
+
+    /// Refreshes DeepSeek dsh titles, prompts, replies, token totals, context pressure, and stale
+    /// turn settlement from `~/.dsh/storages/session_projcache/sessions/<id>.json` off the main thread.
+    private func syncDeepSeekMetadata(for keys: [String]) {
+        for key in keys where sessions[key]?.agent == .deepseek {
+            pendingDeepSeekSyncKeys.insert(key)
+        }
+        guard !deepseekSyncInFlight, !pendingDeepSeekSyncKeys.isEmpty else { return }
+        let batchKeys = Array(pendingDeepSeekSyncKeys)
+        pendingDeepSeekSyncKeys.removeAll(keepingCapacity: true)
+        let pairs: [(key: String, sessionId: String)] = batchKeys.compactMap { key in
+            guard let s = sessions[key], s.agent == .deepseek else { return nil }
+            return (key, s.sessionId)
+        }
+        guard !pairs.isEmpty else { return }
+        deepseekSyncInFlight = true
+        let index = deepseekIndex
+        let home = Paths.home()
+        let ids = pairs.map(\.sessionId)
+        peekQueue.async { [weak self] in
+            let summaries = index.summaries(for: ids, home: home)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.deepseekSyncInFlight = false
+                    let now = Date()
+                    for (key, sid) in pairs {
+                        guard let summary = summaries[sid], self.sessions[key] != nil else { continue }
+                        self.update(key, alert: false) { cur in
+                            guard var cur else { return nil }
+                            var changed = false
+                            let cacheIsFresh = summary.modifiedAt.map { $0 >= cur.lastEventAt } ?? false
+
+                            var peek = cur.peek ?? TranscriptPeek()
+                            var peekChanged = false
+                            if let t = summary.title, t != peek.title, peek.title == nil || cacheIsFresh {
+                                peek.title = t
+                                peekChanged = true
+                            }
+                            // Only backfill truncated cache prompt/reply when live hook events did not supply them,
+                            // and never leak an older turn's response while a newer turn is running.
+                            let hasTurnPrompt = cur.turns.contains { !$0.prompt.isEmpty }
+                            if let p = summary.lastPrompt, !hasTurnPrompt,
+                               peek.lastPrompt == nil || (cacheIsFresh && peek.lastPrompt != p) {
+                                peek.lastPrompt = p
+                                peekChanged = true
+                            }
+                            if let r = summary.lastReply,
+                               cur.turns.last?.lastMessage == nil,
+                               peek.lastReply == nil,
+                               cur.status == .idle || cacheIsFresh {
+                                peek.lastReply = r
+                                peekChanged = true
+                            }
+                            if peekChanged {
+                                cur.peek = peek == TranscriptPeek() ? nil : peek
+                                changed = true
+                            }
+
+                            let sumTotal = summary.totalTokens
+                            if cur.usage == nil {
+                                if sumTotal > 0 {
+                                    // Align startedAt with dsh's creation time so Activity.tokenDelta treats
+                                    // historical totals from a resumed session as baseline, not a live spike.
+                                    if let createdAt = summary.createdAt, createdAt < cur.startedAt {
+                                        cur.startedAt = createdAt
+                                        changed = true
+                                    }
+                                    var u = Usage()
+                                    u.input = summary.inputTokens ?? 0
+                                    u.output = summary.outputTokens ?? 0
+                                    u.cacheRead = summary.cacheReadTokens ?? 0
+                                    u.cacheWrite = summary.cacheWriteTokens ?? 0
+                                    if let ctx = summary.contextUsed, ctx > 0 { u.context = ctx }
+                                    if let win = summary.contextWindow, win > 0 { u.contextWindow = win }
+                                    cur.usage = u
+                                    changed = true
+                                }
+                            } else if var u = cur.usage {
+                                // Keep live hook-accumulated token totals; only supplement context-window figures.
+                                if let ctx = summary.contextUsed, ctx > 0, u.context == 0 || cacheIsFresh {
+                                    u.context = ctx
+                                }
+                                if let win = summary.contextWindow, win > 0 {
+                                    u.contextWindow = win
+                                }
+                                if cur.usage != u {
+                                    cur.usage = u
+                                    changed = true
+                                }
+                            }
+
+                            // Reconcile a turn that already finished in dsh (e.g. while YaaKanban was closed
+                            // or before hooks attached) using the cache file's real mtime, without stomping
+                            // a freshly active turn or an open question.
+                            if summary.turnOpen == false,
+                               !summary.hasActiveQuestion,
+                               let mtime = summary.modifiedAt,
+                               mtime > cur.lastEventAt.addingTimeInterval(1),
+                               cur.status == .stuck
+                                   || ((cur.status == .running || cur.status == .needsInput) && now.timeIntervalSince(cur.lastEventAt) > 15) {
+                                let settledAt = max(mtime, cur.turns.last?.startedAt ?? mtime)
+                                let ev = AgentEvent(agent: .deepseek, sessionId: cur.sessionId, at: settledAt, kind: .statusSnapshot(.idle))
+                                let next = SessionReducer.apply(ev, to: cur)
+                                if next != cur {
+                                    cur = next
+                                    changed = true
+                                }
+                            }
+
+                            return changed ? cur : nil
+                        }
+                    }
+                    if !self.pendingDeepSeekSyncKeys.isEmpty { self.syncDeepSeekMetadata(for: []) }
+                }
+            }
+        }
+    }
+
     /// Silently retires live unpinned Cursor sessions superseded by a `move_agent_to_root`
     /// workspace migration (which creates a new conversation ID for the same sidebar chat).
     private func reconcileCursorMigrations() {
@@ -1580,9 +1717,24 @@ final class AppModel {
         record([ActivityRow(at: Date(), session: key, kind: .focus)])
         let agTarget = antigravityJumpTarget(for: s)
         guard Self.isGone(s) else { telemetry.count(.jump(s.terminal)); jumper.jump(to: s, antigravityTarget: agTarget); return }
+        let agentName = displayName(for: s)
+        if s.agent == .deepseek {
+            let alert = NSAlert()
+            if let icon = BrandMark.image { alert.icon = icon }
+            alert.messageText = String(localized: "\(agentName) is no longer running")
+            alert.informativeText = String(localized: "Run `dsh web` to reopen this session in your browser.")
+            alert.addButton(withTitle: String(localized: "Copy `dsh web`"))
+            alert.addButton(withTitle: String(localized: "Cancel"))
+            alert.runLater { answer in
+                if answer == .alertFirstButtonReturn {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString("dsh web", forType: .string)
+                }
+            }
+            return
+        }
         let runners = waveRunners(for: s)
         let cmd = resumeCommand(for: s)
-        let agentName = displayName(for: s)
         let name = s.terminal?.termProgram.flatMap(TerminalJumper.app(forTermProgram:))?.localizedName ?? String(localized: "Terminal")
         let isDesktopApp = s.isAntigravityApp || TerminalJumper.codexAppThread(s) != nil
         let why: String? = !isDesktopApp && s.terminal?.isWave == true && runners.isEmpty ? String(localized: "Wave’s authorization has expired")

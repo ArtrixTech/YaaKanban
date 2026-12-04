@@ -2,20 +2,24 @@ import Foundation
 
 /// Turns a raw hook envelope into agent-neutral events.
 ///
-/// Claude Code, Codex, DeepSeek dsh (through its Claude hooks bridge), Qwen Code, Droid, ZCode and Kiro CLI
-/// share the Claude hook schema; Gemini CLI, Copilot CLI and Kimi Code are renamed into it. Cursor, Hermes, Cline,
-/// Windsurf and Antigravity have their own. OpenCode, pi and omp run YaaKanban's own plugin, which emits the "yaak" schema (see `Plugins.swift`).
+/// Claude Code, Codex, Qwen Code, Droid, ZCode and Kiro CLI share the Claude hook schema; Gemini CLI,
+/// Copilot CLI and Kimi Code are renamed into it. Cursor, Hermes, Cline, Windsurf and Antigravity have
+/// their own. OpenCode, pi, omp and DeepSeek dsh run YaaKanban's own plugin, which emits the "yaak" schema
+/// (see `Plugins.swift` and `DeepSeek.swift`).
 public enum Normalizer {
     /// Payload key the CLI adds when it is blocking on a permission decision.
     public static let awaitingKey = "_yaak_awaiting"
 
-    /// Tools that are themselves a question to the user.
-    public static let askTools: Set<String> = ["askuserquestion", "request_user_input", "ask_user", "askquestion",
-                                               "ask_question", "ask_followup_question", "ask_permission"]
+    /// Tools that are themselves a question or review gate waiting on the user (not interactive
+    /// hook-approved permissions like Claude Code's `ExitPlanMode`).
+    public static let askTools: Set<String> = ["askuserquestion", "ask_user_question", "request_user_input",
+                                               "ask_user", "askquestion", "ask_question", "ask_followup_question",
+                                               "ask_permission", "exit_plan_mode"]
 
     public static func normalize(_ env: HookEnvelope) -> [AgentEvent] {
         switch env.agent {
-        case .claudeCode, .codex, .deepseek, .qwen, .droid, .kiro: return claudeSchema(env)
+        case .claudeCode, .codex, .qwen, .droid, .kiro: return claudeSchema(env)
+        case .deepseek: return deepseekSchema(env)
         case .zcode: return claudeSchema(withoutTranscript(env))
         case .gemini: return claudeSchema(geminiAsClaude(env))
         case .copilot: return claudeSchema(copilotAsClaude(env))
@@ -62,7 +66,7 @@ public enum Normalizer {
             return [ev(.promptSubmitted(prompt))] + notifiedTasks(prompt).map { ev(.backgroundEnd(id: $0)) }
         case "PreToolUse":
             var out = [ev(.toolStart(id: toolId, name: tool, input: input))]
-            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input)))) }
+            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input, tool: tool)))) }
             return out
         case "PostToolUse", "PostToolUseFailure":
             let resp = p["tool_response"]
@@ -82,8 +86,8 @@ public enum Normalizer {
             }
             return out
         case "PermissionRequest":
-            // Claude routes AskUserQuestion through the permission flow; it is a question, not an approval.
-            if askTools.contains(tool.lowercased()) { return [ev(.needsInput(askText(input)))] }
+            // Claude routes AskUserQuestion / ExitPlanMode through the permission flow; it is a question/review, not a tool approval.
+            if askTools.contains(tool.lowercased()) { return [ev(.needsInput(askText(input, tool: tool)))] }
             let req = PermissionRequest(id: toolId, tool: tool,
                                         summary: ToolSummary.summarize(tool: tool, input: input),
                                         awaitingDecision: p[awaitingKey]?.bool == true,
@@ -289,7 +293,7 @@ public enum Normalizer {
         case "beforeSubmitPrompt": return [ev(.promptSubmitted(p["prompt"]?.string ?? ""))]
         case "preToolUse":
             var out = [ev(.toolStart(id: toolId, name: tool, input: input))]
-            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input)))) }
+            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input, tool: tool)))) }
             return out
         case "postToolUse":
             let out = (p["tool_output"] ?? p["tool_response"]).map(\.text)
@@ -340,7 +344,7 @@ public enum Normalizer {
             return out
         case "pre_tool_call":
             var out = [ev(.toolStart(id: toolId, name: tool, input: input))]
-            if tool == "clarify" || askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input)))) }
+            if tool == "clarify" || askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input, tool: tool)))) }
             return out
         case "post_tool_call":
             let status = x["status"]?.string ?? "ok"
@@ -380,7 +384,7 @@ public enum Normalizer {
         switch env.event {
         case "PreToolUse":
             var out = [ev(.toolStart(id: toolId, name: tool, input: input))]
-            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input)))) }
+            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input, tool: tool)))) }
             return out
         case "PostToolUse":
             let failed: Bool, output: String?
@@ -475,7 +479,7 @@ public enum Normalizer {
             if lower == "ask_permission" {
                 out.append(ev(.needsInput(antigravityPermissionText(args))))
             } else if askTools.contains(lower) {
-                out.append(ev(.needsInput(askText(args))))
+                out.append(ev(.needsInput(askText(args, tool: tool))))
             }
             return out
         case "PostToolUse":
@@ -519,7 +523,7 @@ public enum Normalizer {
         case "prompt": return [ev(.promptSubmitted(p["prompt"]?.string ?? ""))]
         case "tool_start":
             var out = [ev(.toolStart(id: toolId, name: tool, input: input))]
-            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input)))) }
+            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input, tool: tool)))) }
             return out
         case "tool_end":
             return [ev(.toolEnd(id: toolId, name: tool, output: p["output"]?.text, isError: p["is_error"]?.bool == true))]
@@ -536,6 +540,49 @@ public enum Normalizer {
         case "session_end": return [ev(.sessionEnd)]
         case "title": return [ev(.titleChanged(p["title"]?.string))]
         default: return []
+        }
+    }
+
+    // MARK: DeepSeek Harness (`dsh`)
+
+    /// DeepSeek dsh native Cordis plugin emits `yaak`-shaped events (plus `reply`, `usage`,
+    /// `subagent_start`, `subagent_stop`). Legacy Claude-shaped events from the old hooks bridge
+    /// still route to `claudeSchema` so spooled or mid-upgrade events never drop.
+    static func deepseekSchema(_ env: HookEnvelope) -> [AgentEvent] {
+        let p = env.payload
+        if p["hook_event_name"] != nil || claudeEventNames.contains(env.event) {
+            return claudeSchema(env)
+        }
+        guard let sid = p["session_id"]?.string, !sid.isEmpty else { return [] }
+        let subagent = p["subagent_id"]?.string
+        func ev(_ kind: AgentEvent.Kind) -> AgentEvent {
+            AgentEvent(agent: env.agent, sessionId: sid, at: env.receivedAt, kind: kind,
+                       cwd: p["cwd"]?.string ?? env.cwd, transcriptPath: p["transcript_path"]?.string,
+                       agentPid: env.agentPid, terminal: env.terminal, subagentId: subagent,
+                       customAgentId: env.customAgentId)
+        }
+        switch env.event {
+        case "reply":
+            guard let msg = p["message"]?.string, !msg.isEmpty else { return [] }
+            return [ev(.replyPreview(msg))]
+        case "usage":
+            let input = nonNegativeInt(p["input"])
+            let output = nonNegativeInt(p["output"])
+            let cacheRead = nonNegativeInt(p["cache_read"])
+            let cacheWrite = nonNegativeInt(p["cache_write"])
+            guard input > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0 else { return [] }
+            return [ev(.usageDelta(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite))]
+        case "subagent_start":
+            let id = subagent ?? p["id"]?.string ?? "subagent"
+            let kind = p["type"]?.string
+            return [ev(.subagentStart(id: id, type: kind))]
+        case "subagent_stop", "subagent_end":
+            let id = subagent ?? p["id"]?.string ?? ""
+            return [ev(.subagentStop(id: id))]
+        case "attention_notice":
+            return [ev(.attentionNotice(p["message"]?.string ?? String(localized: "Needs your input")))]
+        default:
+            return yaakSchema(env)
         }
     }
 
@@ -590,14 +637,14 @@ public enum Normalizer {
             return [ev(.promptSubmitted(p["prompt"]?.string ?? ""))]
         case "tool_start":
             var out = [ev(.toolStart(id: toolId, name: tool, input: input))]
-            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input)))) }
+            if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input, tool: tool)))) }
             return out
         case "tool_end":
             let outVal = p["output"] ?? p["tool_response"] ?? p["tool_output"] ?? p["error"]
             let failed = (p["is_error"] ?? p["isError"])?.bool == true || p["error"] != nil
             return [ev(.toolEnd(id: toolId, name: tool, output: outVal?.text, isError: failed))]
         case "permission", "permission_request":
-            if askTools.contains(tool.lowercased()) { return [ev(.needsInput(askText(input)))] }
+            if askTools.contains(tool.lowercased()) { return [ev(.needsInput(askText(input, tool: tool)))] }
             let summary = (p["title"] ?? p["summary"] ?? p["message"])?.string
                 ?? ToolSummary.summarize(tool: tool, input: input)
             return [ev(.permission(PermissionRequest(id: toolId, tool: tool, summary: summary,
@@ -641,7 +688,7 @@ public enum Normalizer {
         return "\(tool):\(String(h, radix: 16))"
     }
 
-    static func askText(_ input: JSONValue) -> String {
+    static func askText(_ input: JSONValue, tool: String? = nil) -> String {
         func nonEmpty(_ s: String?) -> String? {
             guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
             return t
@@ -650,8 +697,31 @@ public enum Normalizer {
            let q = nonEmpty(qs.first?["question"]?.string) ?? nonEmpty(qs.first?["prompt"]?.string) {
             return qs.count > 1 ? String(localized: "\(q) (\(qs.count) questions)") : q
         }
-        return nonEmpty(input["question"]?.string) ?? nonEmpty(input["prompt"]?.string) ?? nonEmpty(input["title"]?.string)
-            ?? String(localized: "Agent asked a question")
+        if let plan = nonEmpty(input["plan"]?.string) {
+            if let heading = firstPlanHeading(plan) {
+                return String(localized: "Review plan: \(heading)")
+            }
+            return String(localized: "Plan ready for review")
+        }
+        if let text = nonEmpty(input["question"]?.string) ?? nonEmpty(input["prompt"]?.string) ?? nonEmpty(input["title"]?.string) {
+            return text
+        }
+        if let t = tool?.lowercased(), t == "exit_plan_mode" || t == "exitplanmode" {
+            return String(localized: "Plan ready for review")
+        }
+        return String(localized: "Agent asked a question")
+    }
+
+    private static func firstPlanHeading(_ plan: String) -> String? {
+        for line in plan.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let stripped = trimmed.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+            if !stripped.isEmpty {
+                return stripped.count > 80 ? String(stripped.prefix(79)) + "…" : stripped
+            }
+        }
+        return nil
     }
 
     static func nonNegativeInt(_ v: JSONValue?) -> Int {

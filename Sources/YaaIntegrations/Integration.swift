@@ -8,12 +8,16 @@ public struct FileChange: Equatable, Sendable {
     public var after: String?
     /// Written with mode 0755 (hook scripts).
     public var executable = false
+    /// Whether `Installer.apply` copies the previous contents to `.yaak.bak` before editing or deleting.
+    /// Set `false` for ephemeral secret/runtime state files that must not be persisted in backups.
+    public var backup = true
 
-    public init(path: URL, before: String?, after: String?, executable: Bool = false) {
+    public init(path: URL, before: String?, after: String?, executable: Bool = false, backup: Bool = true) {
         self.path = path
         self.before = before
         self.after = after
         self.executable = executable
+        self.backup = backup
     }
 
     public var isNoop: Bool { before == after }
@@ -104,7 +108,7 @@ public enum Installer {
         for c in changes where !c.isNoop {
             // Write through symlinks (dotfile managers) instead of replacing the link with a file.
             let target = c.path.resolvingSymlinksInPath()
-            if fm.fileExists(atPath: target.path) {
+            if c.backup, fm.fileExists(atPath: target.path) {
                 let bak = URL(fileURLWithPath: c.path.path + backupSuffix)
                 try? fm.removeItem(at: bak)
                 try Data(contentsOf: target).write(to: bak)
