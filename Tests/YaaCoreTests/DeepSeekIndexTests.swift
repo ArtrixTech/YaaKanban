@@ -86,6 +86,249 @@ import Testing
         #expect(second[sid]?.title == "Updated longer title")
     }
 
+    @Test func indexParsesSubagentCatalogChunksAndResolvesRootParentLinks() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Parent with a two-chunk ChunkedList (`head -> previous`) listing child-old and child-1.
+        let parentJSON = """
+        {
+          "version": 7,
+          "record": {
+            "identity": { "cwd": "/Users/artrix/GitHub/OthTok", "createdAt": 1796664397986 },
+            "rows": {
+              "title": { "ver": 1, "seq": 422, "val": "视频项目复盘与方法论反思" },
+              "subagent": { "ver": 2, "seq": 422, "val": {} },
+              "subagentTiming": { "ver": 3, "seq": 422, "val": { "descriptorSeen": false, "settledMs": 0 } },
+              "subagentCatalog": {
+                "ver": 6,
+                "seq": 422,
+                "val": {
+                  "inheritedEventCount": 0,
+                  "head": {
+                    "values": [
+                      { "version": 3, "childId": "child-1", "childCreatedAt": 1796664984461, "mode": "continuable", "label": "Adversarial review of retrospective doc", "name": "critic" }
+                    ],
+                    "previous": {
+                      "values": [
+                        { "version": 3, "childId": "child-old", "childCreatedAt": 1796664900000, "mode": "one-shot", "label": "Earlier scout", "name": "scout" }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        // Depth-1 child that itself spawns a depth-2 grandchild.
+        let childJSON = """
+        {
+          "version": 7,
+          "record": {
+            "rows": {
+              "title": { "ver": 1, "seq": 137, "val": "你是一名对抗性审查者，与刚" },
+              "subagent": { "ver": 2, "seq": 137, "val": { "identity": { "mode": "continuable", "label": "Adversarial review of retrospective doc", "seq": 0 } } },
+              "subagentTiming": { "ver": 3, "seq": 137, "val": { "descriptorSeen": true, "settledMs": 383636 } },
+              "subagentCatalog": {
+                "ver": 6,
+                "seq": 137,
+                "val": {
+                  "inheritedEventCount": 0,
+                  "head": {
+                    "values": [
+                      { "version": 3, "childId": "grand-1", "childCreatedAt": 1796665000000, "mode": "continuable", "label": "Fact verifier", "name": "checker" }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        // Orphaned subagent whose parent catalog has not flushed (or was removed).
+        let orphanJSON = """
+        {
+          "version": 7,
+          "record": {
+            "rows": {
+              "title": { "ver": 1, "seq": 10, "val": "You are an independent, adversarial" },
+              "subagent": { "ver": 2, "seq": 10, "val": { "identity": { "mode": "continuable", "label": "Adversarial method audit", "seq": 0 } } },
+              "subagentTiming": { "ver": 3, "seq": 10, "val": { "descriptorSeen": true, "settledMs": 0 } }
+            }
+          }
+        }
+        """
+        // Ordinary top-level session must never be classified as a subagent.
+        let topLevelJSON = """
+        {
+          "version": 7,
+          "record": {
+            "rows": {
+              "title": { "ver": 1, "seq": 12, "val": "Ordinary forked session" },
+              "subagent": { "ver": 2, "seq": 12, "val": {} },
+              "subagentTiming": { "ver": 3, "seq": 12, "val": { "descriptorSeen": false, "settledMs": 0 } }
+            }
+          }
+        }
+        """
+
+        try parentJSON.write(to: dir.appendingPathComponent("session-root.json"), atomically: true, encoding: .utf8)
+        try childJSON.write(to: dir.appendingPathComponent("child-1.json"), atomically: true, encoding: .utf8)
+        try orphanJSON.write(to: dir.appendingPathComponent("orphan-1.json"), atomically: true, encoding: .utf8)
+        try topLevelJSON.write(to: dir.appendingPathComponent("session-fork.json"), atomically: true, encoding: .utf8)
+
+        let idx = DeepSeekIndex()
+        let parsedParent = try #require(DeepSeekIndex.parse(Data(parentJSON.utf8)))
+        #expect(!parsedParent.isSubagent)
+        #expect(parsedParent.subagentChildren.map(\.id) == ["child-old", "child-1"])
+
+        let parsedChild = try #require(DeepSeekIndex.parse(Data(childJSON.utf8)))
+        #expect(parsedChild.isSubagent)
+        #expect(parsedChild.subagentLabel == "Adversarial review of retrospective doc")
+
+        // Direct children (across both chunks) and depth-2 grandchildren fold to session-root.
+        #expect(idx.parentLink(for: "session-root", in: dir) == nil)
+        #expect(idx.parentLink(for: "session-fork", in: dir) == nil)
+        #expect(idx.parentLink(for: "child-old", in: dir) == .root("session-root"))
+        #expect(idx.parentLink(for: "child-1", in: dir) == .root("session-root"))
+        #expect(idx.parentLink(for: "grand-1", in: dir) == .root("session-root"))
+        #expect(idx.parentLink(for: "orphan-1", in: dir) == .unresolvedSubagent)
+
+        // Preferred title uses subagent descriptor / catalog label instead of truncated prompt.
+        let orphanSum = idx.summaries(for: ["orphan-1"], in: dir)["orphan-1"]
+        #expect(DeepSeekIndex.preferredTitle(summary: orphanSum, catalogEntry: nil, isSubagent: true) == "Adversarial method audit")
+        #expect(DeepSeekIndex.preferredTitle(summary: nil, catalogEntry: idx.subagentEntry(for: "grand-1", in: dir), isSubagent: true) == "Fact verifier")
+        #expect(DeepSeekIndex.preferredTitle(summary: parsedParent, catalogEntry: nil, isSubagent: false) == "视频项目复盘与方法论反思")
+
+        // Live hook hint marks a subagent immediately before projcache flushes, then upgrades once parent flushes.
+        idx.markKnownSubagent("brand-new-sub")
+        #expect(idx.parentLink(for: "brand-new-sub", in: dir, useCache: false) == .unresolvedSubagent)
+
+        let updatedParentJSON = """
+        {
+          "version": 7,
+          "record": {
+            "rows": {
+              "title": { "ver": 1, "seq": 500, "val": "视频项目复盘与方法论反思" },
+              "subagentCatalog": {
+                "ver": 6,
+                "seq": 500,
+                "val": {
+                  "inheritedEventCount": 0,
+                  "head": {
+                    "values": [
+                      { "version": 3, "childId": "child-1", "childCreatedAt": 1796664984461, "mode": "continuable", "label": "Adversarial review of retrospective doc", "name": "critic" },
+                      { "version": 3, "childId": "brand-new-sub", "childCreatedAt": 1796665100000, "mode": "continuable", "label": "Fresh check", "name": "fresh" }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        try updatedParentJSON.write(to: dir.appendingPathComponent("session-root.json"), atomically: true, encoding: .utf8)
+        // Fetching the updated parent summary invalidates the catalog TTL immediately.
+        _ = idx.summaries(for: ["session-root"], in: dir)
+        #expect(idx.parentLink(for: "brand-new-sub", in: dir, useCache: true) == .root("session-root"))
+        #expect(idx.subagentEntry(for: "brand-new-sub", in: dir)?.name == "fresh")
+    }
+
+    @Test func indexHandlesCyclesInSubagentCatalogSafely() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try #"{"record":{"rows":{"subagentCatalog":{"val":{"head":{"values":[{"childId":"b"}]}}}}}}"#
+            .write(to: dir.appendingPathComponent("a.json"), atomically: true, encoding: .utf8)
+        try #"{"record":{"rows":{"subagentCatalog":{"val":{"head":{"values":[{"childId":"a"}]}}}}}}"#
+            .write(to: dir.appendingPathComponent("b.json"), atomically: true, encoding: .utf8)
+        let idx = DeepSeekIndex()
+        // A cycle has no root: refuse to emit cyclic parent links.
+        #expect(idx.parentLink(for: "a", in: dir, useCache: false) == nil)
+        #expect(idx.parentLink(for: "b", in: dir, useCache: false) == nil)
+    }
+
+    @Test func indexDistinguishesUserForkOfSubagentFromSeededSubagent() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Ordinary user fork of a subagent: inherits ancestor's subagent/descriptor at seq 0 < inheritedEventCount (138).
+        let userForkOfSubJSON = """
+        {
+          "version": 7,
+          "record": {
+            "identity": { "cwd": "/repo", "createdAt": 1796665500000, "isSeeded": true, "inheritedEventCount": 138 },
+            "rows": {
+              "title": { "ver": 1, "seq": 145, "val": "Continue critic discussion" },
+              "subagent": { "ver": 2, "seq": 145, "val": { "identity": { "mode": "continuable", "label": "Old critic label", "seq": 0 } } },
+              "subagentTiming": { "ver": 3, "seq": 145, "val": { "descriptorSeen": true, "settledMs": 383636 } }
+            }
+          }
+        }
+        """
+        // Real `subagent_fork` child: seeded with 227 parent events, appends its own descriptor at seq 228 >= 227.
+        let seededSubagentJSON = """
+        {
+          "version": 7,
+          "record": {
+            "identity": { "cwd": "/repo", "createdAt": 1796665600000, "isSeeded": true, "inheritedEventCount": 227 },
+            "rows": {
+              "title": { "ver": 1, "seq": 240, "val": "Raw prompt prefix" },
+              "subagent": { "ver": 2, "seq": 240, "val": { "identity": { "mode": "continuable", "label": "Forked reviewer", "seq": 228 } } },
+              "subagentTiming": { "ver": 3, "seq": 240, "val": { "descriptorSeen": true, "settledMs": 0 } }
+            }
+          }
+        }
+        """
+
+        try userForkOfSubJSON.write(to: dir.appendingPathComponent("session-user-fork.json"), atomically: true, encoding: .utf8)
+        try seededSubagentJSON.write(to: dir.appendingPathComponent("sub-forked.json"), atomically: true, encoding: .utf8)
+
+        let parsedUserFork = try #require(DeepSeekIndex.parse(Data(userForkOfSubJSON.utf8)))
+        #expect(!parsedUserFork.isSubagent)
+        #expect(parsedUserFork.subagentLabel == nil)
+        #expect(DeepSeekIndex.preferredTitle(summary: parsedUserFork, catalogEntry: nil, isSubagent: false) == "Continue critic discussion")
+
+        let parsedSeededSub = try #require(DeepSeekIndex.parse(Data(seededSubagentJSON.utf8)))
+        #expect(parsedSeededSub.isSubagent)
+        #expect(parsedSeededSub.subagentLabel == "Forked reviewer")
+
+        let idx = DeepSeekIndex()
+        #expect(idx.parentLink(for: "session-user-fork", in: dir, useCache: false) == nil)
+        #expect(idx.parentLink(for: "sub-forked", in: dir, useCache: true) == .unresolvedSubagent)
+        // Memory-only cachedParentLink agrees without touching disk.
+        #expect(idx.cachedParentLink(for: "session-user-fork", in: dir) == nil)
+        #expect(idx.cachedParentLink(for: "sub-forked", in: dir) == .unresolvedSubagent)
+    }
+
+    @Test func indexCanonicalizesSymlinkedDirAndCallerLinkUpgradesSentinel() throws {
+        let base = try tempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let realDir = base.appendingPathComponent("real-sessions")
+        let linkDir = base.appendingPathComponent("link-sessions")
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+        try #"{"record":{"rows":{"title":{"val":"Root"},"subagentCatalog":{"val":{"head":{"values":[{"childId":"c1","label":"Worker"}]}}}}}}"#
+            .write(to: realDir.appendingPathComponent("root.json"), atomically: true, encoding: .utf8)
+
+        let idx = DeepSeekIndex()
+        idx.refreshCatalog(in: linkDir)
+        // Lookups via either symlinked or real path share one canonical cache.
+        #expect(idx.cachedParentLink(for: "c1", in: linkDir) == .root("root"))
+        #expect(idx.cachedParentLink(for: "c1", in: realDir) == .root("root"))
+        #expect(idx.summaries(for: ["root"], in: linkDir)["root"]?.title == "Root")
+        #expect(idx.subagentEntry(for: "c1", in: realDir, useCache: true)?.label == "Worker")
+
+        // CallerLink.rootCaller does not stop on `unresolvedParentKey` when `resolveParent` knows the real root.
+        var mid = SessionState(agent: .deepseek, sessionId: "c1", at: t0)
+        mid.parentId = DeepSeekIndex.unresolvedParentKey
+        let resolved = CallerLink.rootCaller(from: mid.id, excluding: "claude-code:tool-1", among: [mid]) { key in
+            key == mid.id ? SessionState.key(.deepseek, "root") : nil
+        }
+        #expect(resolved == SessionState.key(.deepseek, "root"))
+    }
+
     @Test func runtimeSelectsAliveWebInstanceAndOrigins() throws {
         let h = try tempDir()
         defer { try? FileManager.default.removeItem(at: h) }
@@ -202,6 +445,27 @@ import Testing
             "tool_name": .string("exit_plan_mode"), "tool_use_id": .string("t1"), "tool_input": planInput
         ]))
         #expect(legacy.count == 2)
+
+        // Legacy dsh-hooks-claude-code SubagentStart/Stop reports child id as both session_id and agent_id;
+        // must never attach a subagent to itself.
+        let selfSubStart = env("SubagentStart", [
+            "session_id": .string("child-42"), "hook_event_name": .string("SubagentStart"),
+            "agent_id": .string("child-42"), "agent_type": .string("general-purpose")
+        ])
+        #expect(Normalizer.legacyDeepSeekSubagentId(selfSubStart) == "child-42")
+        #expect(Normalizer.normalize(selfSubStart).isEmpty)
+        let selfSubStop = env("SubagentStop", [
+            "session_id": .string("child-42"), "hook_event_name": .string("SubagentStop"),
+            "agent_id": .string("child-42"), "agent_type": .string("general-purpose")
+        ])
+        #expect(Normalizer.legacyDeepSeekSubagentId(selfSubStop) == "child-42")
+        #expect(Normalizer.normalize(selfSubStop).isEmpty)
+        let normalParentSubStart = env("SubagentStart", [
+            "session_id": .string("parent-1"), "hook_event_name": .string("SubagentStart"),
+            "agent_id": .string("child-42"), "agent_type": .string("general-purpose")
+        ])
+        #expect(Normalizer.legacyDeepSeekSubagentId(normalParentSubStart) == nil)
+        #expect(Normalizer.normalize(normalParentSubStart).count == 1)
     }
 
     @Test func stuckDetectorHealsPreexistingStuckExitPlanMode() {

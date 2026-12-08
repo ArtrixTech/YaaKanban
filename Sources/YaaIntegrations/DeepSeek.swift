@@ -366,21 +366,67 @@ public struct DeepSeekIntegration: Integration {
             chain = chain.then(() => runYaak(event, body)).catch(() => {})
           }
 
+          const MAX_PARENT_CACHE = 2048
           const parentOf = new Map()
+          const subagentLabels = new Map()
           const toolNames = new Map()
           const sessionToolIds = new Map()
           const lastReply = new Map()
           const approvalPolicy = new Map()
 
+          const rememberParent = (childId, parentId) => {
+            if (!childId || !parentId || childId === parentId) return
+            if (parentOf.has(childId)) parentOf.delete(childId)
+            parentOf.set(childId, parentId)
+            if (parentOf.size > MAX_PARENT_CACHE) {
+              const oldest = parentOf.keys().next().value
+              if (oldest !== undefined) parentOf.delete(oldest)
+            }
+          }
+
+          const rememberSubagentLabel = (childId, label) => {
+            if (!childId || typeof label !== "string") return
+            const clean = label.trim()
+            if (!clean) return
+            if (subagentLabels.has(childId)) subagentLabels.delete(childId)
+            subagentLabels.set(childId, clean)
+            if (subagentLabels.size > MAX_PARENT_CACHE) {
+              const oldest = subagentLabels.keys().next().value
+              if (oldest !== undefined) subagentLabels.delete(oldest)
+            }
+          }
+
+          const directParentOf = (id) => {
+            const cached = parentOf.get(id)
+            if (cached) return cached
+            try {
+              const h = ctx.get("sessions")?.get?.(id)?.header
+              if (h?.origin === "subagent" && h.parentSession && h.parentSession !== id) {
+                rememberParent(id, h.parentSession)
+                return h.parentSession
+              }
+            } catch {}
+            return undefined
+          }
+
           const rootOf = (id) => {
             let cur = id
             const seen = new Set([cur])
-            for (let i = 0; i < 8; i++) {
-              const p = parentOf.get(cur)
+            for (let i = 0; i < 16; i++) {
+              const p = directParentOf(cur)
               if (!p || seen.has(p)) break
               seen.add(p)
               cur = p
             }
+            try {
+              const agents = ctx.get("agents")
+              const liveAgent = agents?.get?.(cur) ?? agents?.get?.(id)
+              const treeRoot = liveAgent && ctx.get("subagents")?.rootOf?.(liveAgent)?.id
+              if (treeRoot && treeRoot !== cur && !seen.has(treeRoot)) {
+                rememberParent(cur, treeRoot)
+                cur = treeRoot
+              }
+            } catch {}
             return cur
           }
 
@@ -388,14 +434,14 @@ public struct DeepSeekIntegration: Integration {
             const sid = session?.header?.id
             if (!sid) return null
             if (session.header?.origin === "subagent" && session.header?.parentSession) {
-              parentOf.set(sid, session.header.parentSession)
+              rememberParent(sid, session.header.parentSession)
             }
             const isSub = session.header?.origin === "subagent" || parentOf.has(sid)
             if (!isSub) return { sessionId: sid, subagentId: undefined, isSubagent: false }
             const root = rootOf(sid)
-            return root !== sid
-              ? { sessionId: root, subagentId: sid, isSubagent: true }
-              : { sessionId: sid, subagentId: undefined, isSubagent: false }
+            // Never leak an unparented subagent as a standalone top-level card.
+            if (!root || root === sid) return null
+            return { sessionId: root, subagentId: sid, isSubagent: true }
           }
 
           const cwdOf = (session) => {
@@ -417,7 +463,8 @@ public struct DeepSeekIntegration: Integration {
 
           const cleanupSession = (sid) => {
             if (!sid) return
-            parentOf.delete(sid)
+            // Keep parentOf across disposal (bounded by MAX_PARENT_CACHE) so resumed continuable
+            // subagents and nested grandchildren still resolve to their root session.
             lastReply.delete(sid)
             approvalPolicy.delete(sid)
             const ids = sessionToolIds.get(sid)
@@ -458,10 +505,20 @@ public struct DeepSeekIntegration: Integration {
           ctx.on("subagent/start", (info) => {
             try {
               if (!info?.id || !info?.parentSessionId) return
-              parentOf.set(info.id, info.parentSessionId)
+              rememberParent(info.id, info.parentSessionId)
               const root = rootOf(info.id)
               if (root && root !== info.id) {
-                send("subagent_start", { session_id: root, subagent_id: info.id, type: info.provider || "subagent" })
+                let label = subagentLabels.get(info.id)
+                if (!label) {
+                  try {
+                    const child = ctx.get("agents")?.get?.(info.id)
+                    const selfName = child && ctx.get("subagents")?.namesOf?.(child)?.self
+                    if (typeof selfName === "string" && selfName.trim() && selfName !== info.id) {
+                      label = selfName.trim()
+                    }
+                  } catch {}
+                }
+                send("subagent_start", { session_id: root, subagent_id: info.id, type: label || info.provider || "subagent" })
               }
             } catch {}
           })
@@ -469,11 +526,11 @@ public struct DeepSeekIntegration: Integration {
           ctx.on("subagent/end", (info) => {
             try {
               if (!info?.id) return
-              const root = parentOf.has(info.id) ? rootOf(info.id) : (info.parentSessionId ? rootOf(info.parentSessionId) : null)
+              if (info.parentSessionId) rememberParent(info.id, info.parentSessionId)
+              const root = rootOf(info.id)
               if (root && root !== info.id) {
                 send("subagent_stop", { session_id: root, subagent_id: info.id })
               }
-              parentOf.delete(info.id)
             } catch {}
           })
 
@@ -511,9 +568,22 @@ public struct DeepSeekIntegration: Integration {
 
           ctx.on("session/event", (session, event) => {
             try {
-              const t = targetOf(session)
-              if (!t || !event?.type) return
               const rawSid = session?.header?.id
+              if (!rawSid || !event?.type) return
+              if (event.type === "subagent/catalog") {
+                const d = event.data || {}
+                if (d.childId) {
+                  rememberParent(d.childId, rawSid)
+                  rememberSubagentLabel(d.childId, d.label || d.name)
+                }
+                return
+              }
+              if (event.type === "subagent/descriptor") {
+                rememberSubagentLabel(rawSid, event.data?.label)
+                return
+              }
+              const t = targetOf(session)
+              if (!t) return
               const cwd = cwdOf(session)
               const base = t.subagentId
                 ? { session_id: t.sessionId, cwd, subagent_id: t.subagentId }

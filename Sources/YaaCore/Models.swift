@@ -238,7 +238,13 @@ public enum CallerLink {
         var cur = start
         var seen: Set<String> = [selfId, cur]
         for _ in 0..<8 {
-            let next = byId[cur]?.parentId ?? resolveParent(cur)
+            let stored = byId[cur]?.parentId
+            let next: String?
+            if let stored, stored != DeepSeekIndex.unresolvedParentKey {
+                next = stored
+            } else {
+                next = resolveParent(cur) ?? stored
+            }
             guard let next, !next.isEmpty, seen.insert(next).inserted else { break }
             cur = next
         }

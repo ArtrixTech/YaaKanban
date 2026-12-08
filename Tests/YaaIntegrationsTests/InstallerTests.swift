@@ -484,6 +484,157 @@ private func json(_ url: URL) throws -> [String: Any] {
         #expect(i.status(home: h) == .notInstalled)
     }
 
+    @Test func deepseekNativePluginFoldsNestedAndUnparentedSubagents() throws {
+        let node = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        guard let node else { return }
+        let h = try home([".dsh"])
+        let dir = h.appendingPathComponent(".dsh/yaakanban")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let logFile = h.appendingPathComponent("events.jsonl")
+        let fakeYaak = h.appendingPathComponent("fake-yaak.sh")
+        try """
+        #!/bin/sh
+        body=$(cat)
+        printf '%s\\t%s\\n' "$3" "$body" >> \(shellQuote(logFile.path))
+        """.write(to: fakeYaak, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeYaak.path)
+
+        let pluginURL = dir.appendingPathComponent("plugin.mjs")
+        let src = DeepSeekIntegration.pluginSource(yaak: fakeYaak.path, runtimePath: dir.appendingPathComponent("runtime.json").path)
+        try src.write(to: pluginURL, atomically: true, encoding: .utf8)
+
+        let driver = h.appendingPathComponent("driver.mjs")
+        try """
+        import { apply } from \(PluginSource.jsString(pluginURL.absoluteString))
+        const handlers = new Map()
+        const sessions = new Map()
+        const ctx = {
+          on(ev, fn) {
+            if (!handlers.has(ev)) handlers.set(ev, [])
+            handlers.get(ev).push(fn)
+          },
+          inject() {},
+          get(name) {
+            if (name === "sessions") return sessions
+            return undefined
+          },
+        }
+        const emit = (ev, ...args) => { for (const fn of (handlers.get(ev) || [])) fn(...args) }
+
+        apply(ctx)
+
+        const root = { header: { id: "session-root", cwd: "/repo" } }
+        const child = { header: { id: "child-1", cwd: "/repo", origin: "subagent", parentSession: "session-root" } }
+        const grand = { header: { id: "grand-1", cwd: "/repo", origin: "subagent", parentSession: "child-1" } }
+        const orphan = { header: { id: "orphan-sub", cwd: "/repo", origin: "subagent" } }
+        const userFork = { header: { id: "session-fork", cwd: "/repo", parentSession: "session-root" } }
+        sessions.set(root.header.id, root)
+        sessions.set(child.header.id, child)
+        sessions.set(grand.header.id, grand)
+
+        emit("agent/created", { agent: { session: root } })
+        emit("session/event", root, { type: "subagent/catalog", data: { childId: "child-1", label: "Adversarial review", name: "critic" } })
+        emit("subagent/start", { id: "child-1", parentSessionId: "session-root", provider: "fork" })
+        emit("agent/created", { agent: { session: child } })
+        emit("session/event", child, { type: "tool/call", data: { callId: "c1", name: "read", arguments: "{}" } })
+        emit("subagent/end", { id: "child-1", parentSessionId: "session-root", provider: "fork" })
+        emit("session/disposed", child)
+        sessions.delete("child-1")
+
+        // Grandchild firing after intermediate child settled and disposed must still fold to root, never leak child-1.
+        emit("subagent/start", { id: "grand-1", parentSessionId: "child-1", provider: "spawn" })
+        emit("session/event", grand, { type: "tool/call", data: { callId: "c2", name: "grep", arguments: "{}" } })
+        emit("subagent/end", { id: "grand-1", parentSessionId: "child-1", provider: "spawn" })
+
+        // Unparented subagent must never leak as a standalone card.
+        emit("agent/created", { agent: { session: orphan } })
+        emit("session/event", orphan, { type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "secret" }] } })
+        emit("session/event", orphan, { type: "tool/call", data: { callId: "c3", name: "bash", arguments: "{}" } })
+        emit("session/event", orphan, { type: "turn/end", data: { reason: { kind: "completed" } } })
+
+        // Ordinary user-forked session (parentSession set, origin absent) must remain a top-level session.
+        emit("agent/created", { agent: { session: userFork } })
+
+        // Cold-resumed grandchild after plugin HMR/restart (`parentOf` empty, intermediate child-cold absent
+        // from sessions/agents, only `ctx.subagents.rootOf(grandAgent)` knows `session-root`), followed by
+        // disposal BEFORE `subagent/end`: must fold start/tool/stop to `session-root`, never leak `child-cold`.
+        const hmrHandlers = new Map()
+        const hmrAgents = new Map()
+        const hmrSessions = new Map()
+        const hmrCtx = {
+          on(ev, fn) {
+            if (!hmrHandlers.has(ev)) hmrHandlers.set(ev, [])
+            hmrHandlers.get(ev).push(fn)
+          },
+          inject() {},
+          get(name) {
+            if (name === "sessions") return hmrSessions
+            if (name === "agents") return hmrAgents
+            if (name === "subagents") return { rootOf: (a) => (a && a.id === "grand-cold" ? { id: "session-root" } : a) }
+            return undefined
+          },
+        }
+        const hmrEmit = (ev, ...args) => { for (const fn of (hmrHandlers.get(ev) || [])) fn(...args) }
+        apply(hmrCtx)
+        const grandCold = { header: { id: "grand-cold", cwd: "/repo", origin: "subagent", parentSession: "child-cold" } }
+        hmrSessions.set("grand-cold", grandCold)
+        hmrAgents.set("grand-cold", { id: "grand-cold", session: grandCold })
+        hmrEmit("subagent/start", { id: "grand-cold", parentSessionId: "child-cold", provider: "fork" })
+        hmrEmit("session/event", grandCold, { type: "tool/call", data: { callId: "c-cold", name: "read", arguments: "{}" } })
+        // dsh disposes the child agent and removes it from `agents`/`sessions` BEFORE emitting `subagent/end`.
+        hmrAgents.delete("grand-cold")
+        hmrSessions.delete("grand-cold")
+        hmrEmit("session/disposed", grandCold)
+        hmrEmit("subagent/end", { id: "grand-cold", parentSessionId: "child-cold", provider: "fork" })
+
+        // Wait for async hook spawn chain to flush.
+        await new Promise((r) => setTimeout(r, 800))
+        """.write(to: driver, atomically: true, encoding: .utf8)
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: node)
+        p.arguments = [driver.path]
+        let errPipe = Pipe()
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = errPipe
+        try p.run()
+        p.waitUntilExit()
+        let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        #expect(p.terminationStatus == 0, "node driver failed: \(stderr)")
+
+        let raw = try String(contentsOf: logFile, encoding: .utf8)
+        let events: [(event: String, payload: JSONValue)] = raw
+            .split(separator: "\n")
+            .compactMap { line in
+                let parts = line.split(separator: "\t", maxSplits: 1)
+                guard parts.count == 2, let json = JSONValue.parse(Data(parts[1].utf8)) else { return nil }
+                return (String(parts[0]), json)
+            }
+
+        let sessionIds = Set(events.compactMap { $0.payload["session_id"]?.string })
+        #expect(sessionIds == ["session-root", "session-fork"])
+        #expect(!sessionIds.contains("child-1"))
+        #expect(!sessionIds.contains("grand-1"))
+        #expect(!sessionIds.contains("orphan-sub"))
+        #expect(!sessionIds.contains("child-cold"))
+        #expect(!sessionIds.contains("grand-cold"))
+
+        let grandStart = events.first { $0.event == "subagent_start" && $0.payload["subagent_id"]?.string == "grand-1" }
+        #expect(grandStart?.payload["session_id"]?.string == "session-root")
+        let grandTool = events.first { $0.event == "tool_start" && $0.payload["id"]?.string == "c2" }
+        #expect(grandTool?.payload["session_id"]?.string == "session-root")
+        #expect(grandTool?.payload["subagent_id"]?.string == "grand-1")
+        let childStart = events.first { $0.event == "subagent_start" && $0.payload["subagent_id"]?.string == "child-1" }
+        #expect(childStart?.payload["type"]?.string == "Adversarial review")
+
+        let coldStart = events.first { $0.event == "subagent_start" && $0.payload["subagent_id"]?.string == "grand-cold" }
+        #expect(coldStart?.payload["session_id"]?.string == "session-root")
+        let coldTool = events.first { $0.event == "tool_start" && $0.payload["id"]?.string == "c-cold" }
+        #expect(coldTool?.payload["session_id"]?.string == "session-root")
+        let coldStop = events.first { $0.event == "subagent_stop" && $0.payload["subagent_id"]?.string == "grand-cold" }
+        #expect(coldStop?.payload["session_id"]?.string == "session-root")
+    }
+
     @Test func stableLink() throws {
         let h = try home([])
         let a = try StableYaak.ensure(home: h, target: "/A.app/Contents/Helpers/yaak")

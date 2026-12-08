@@ -1,5 +1,29 @@
 import Foundation
 
+/// One child subagent entry recorded in a parent session's `subagentCatalog` projection row.
+public struct DeepSeekSubagentEntry: Equatable, Sendable {
+    public var id: String
+    public var name: String?
+    public var label: String?
+    public var mode: String?
+
+    public init(id: String, name: String? = nil, label: String? = nil, mode: String? = nil) {
+        self.id = id
+        self.name = name
+        self.label = label
+        self.mode = mode
+    }
+}
+
+/// Resolved parent relationship for a DeepSeek dsh session from `session_projcache`.
+public enum DeepSeekParentLink: Equatable, Sendable {
+    /// Fold under this top-level root DeepSeek session ID.
+    case root(String)
+    /// Confirmed subagent (from its own `subagent` descriptor or a live hook hint), whose parent
+    /// session has not flushed `subagentCatalog` to disk yet or is no longer present.
+    case unresolvedSubagent
+}
+
 /// Metadata read from DeepSeek dsh's per-session projection cache
 /// (`~/.dsh/storages/session_projcache/sessions/<sessionId>.json`).
 public struct DeepSeekSummary: Equatable, Sendable {
@@ -17,13 +41,21 @@ public struct DeepSeekSummary: Equatable, Sendable {
     public var cwd: String?
     public var createdAt: Date?
     public var modifiedAt: Date?
+    /// True when the session's own projection cache carries a subagent descriptor.
+    public var isSubagent: Bool
+    /// Creation label from `rows.subagent.val.identity.label` (cleaner than the truncated first prompt).
+    public var subagentLabel: String?
+    /// Direct child subagents listed in `rows.subagentCatalog.val.head`.
+    public var subagentChildren: [DeepSeekSubagentEntry]
 
     public init(title: String? = nil, lastPrompt: String? = nil, lastReply: String? = nil,
                 turnOpen: Bool? = nil, inputTokens: Int? = nil, outputTokens: Int? = nil,
                 cacheReadTokens: Int? = nil, cacheWriteTokens: Int? = nil,
                 contextUsed: Int? = nil, contextWindow: Int? = nil,
                 hasActiveQuestion: Bool = false, cwd: String? = nil,
-                createdAt: Date? = nil, modifiedAt: Date? = nil) {
+                createdAt: Date? = nil, modifiedAt: Date? = nil,
+                isSubagent: Bool = false, subagentLabel: String? = nil,
+                subagentChildren: [DeepSeekSubagentEntry] = []) {
         self.title = title
         self.lastPrompt = lastPrompt
         self.lastReply = lastReply
@@ -38,6 +70,9 @@ public struct DeepSeekSummary: Equatable, Sendable {
         self.cwd = cwd
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
+        self.isSubagent = isSubagent
+        self.subagentLabel = subagentLabel
+        self.subagentChildren = subagentChildren
     }
 
     public var totalTokens: Int {
@@ -48,6 +83,14 @@ public struct DeepSeekSummary: Equatable, Sendable {
 /// Read-only, mtime-cached lookup of DeepSeek dsh conversation metadata from
 /// `~/.dsh/storages/session_projcache/sessions/<id>.json`.
 public final class DeepSeekIndex: @unchecked Sendable {
+    /// Synthetic `parentId` assigned to a confirmed DeepSeek subagent while its parent's
+    /// `subagentCatalog` has not flushed to disk yet (or no longer exists). Upgraded to the real
+    /// root parent key as soon as the parent catalog is seen.
+    public static let unresolvedParentKey = "deepseek:__subagent__"
+
+    private static let catalogTTL: TimeInterval = 2.0
+    private static let maxKnownSubagents = 2048
+
     private struct Stamp: Equatable {
         var mtime: Date
         var size: Int
@@ -58,13 +101,54 @@ public final class DeepSeekIndex: @unchecked Sendable {
         var summary: DeepSeekSummary?
     }
 
+    private struct CatalogCache {
+        var checkedAt: Date
+        var fileStamps: [String: Stamp]
+        var parentOf: [String: String]
+        var childMeta: [String: DeepSeekSubagentEntry]
+        var subagentIds: Set<String>
+    }
+
+    private let ioLock = NSLock()
     private let lock = NSLock()
     private var cache: [String: Entry] = [:]
+    private var catalogCaches: [String: CatalogCache] = [:]
+    private var knownSubagents: [String] = []
+    private var knownSubagentSet: Set<String> = []
 
     public init() {}
 
     public static func sessionsDir(home: URL = Paths.home()) -> URL {
         home.appendingPathComponent(".dsh/storages/session_projcache/sessions")
+    }
+
+    private static func canonicalDir(_ dir: URL) -> URL {
+        dir.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    /// Remembers a session ID known from a live hook (e.g. legacy `SubagentStart` where
+    /// `session_id == agent_id`) to be a subagent, even before `session_projcache` flushes.
+    public func markKnownSubagent(_ sessionId: String) {
+        guard Self.isSafeSessionId(sessionId) else { return }
+        lock.withLock {
+            guard knownSubagentSet.insert(sessionId).inserted else { return }
+            knownSubagents.append(sessionId)
+            if knownSubagents.count > Self.maxKnownSubagents {
+                let evicted = knownSubagents.removeFirst()
+                knownSubagentSet.remove(evicted)
+            }
+        }
+    }
+
+    /// Preferred display title for a DeepSeek session: subagents prefer their descriptor / catalog
+    /// label or name over the auto-truncated prompt title.
+    public static func preferredTitle(summary: DeepSeekSummary?,
+                                      catalogEntry: DeepSeekSubagentEntry?,
+                                      isSubagent: Bool) -> String? {
+        if isSubagent || summary?.isSubagent == true {
+            return summary?.subagentLabel ?? catalogEntry?.label ?? catalogEntry?.name ?? summary?.title
+        }
+        return summary?.title
     }
 
     public func summaries(for sessionIds: [String], home: URL = Paths.home()) -> [String: DeepSeekSummary] {
@@ -74,24 +158,203 @@ public final class DeepSeekIndex: @unchecked Sendable {
     public func summaries(for sessionIds: [String], in dir: URL) -> [String: DeepSeekSummary] {
         let unique = Array(Set(sessionIds.filter(Self.isSafeSessionId)))
         guard !unique.isEmpty else { return [:] }
-        var out: [String: DeepSeekSummary] = [:]
-        for sid in unique {
-            let file = dir.appendingPathComponent("\(sid).json")
-            guard let stamp = Self.fileStamp(for: file) else {
-                lock.withLock { _ = cache.removeValue(forKey: file.path) }
-                continue
+        let canonDir = Self.canonicalDir(dir)
+        return ioLock.withLock {
+            var out: [String: DeepSeekSummary] = [:]
+            var changedAny = false
+            for sid in unique {
+                let file = canonDir.appendingPathComponent("\(sid).json").resolvingSymlinksInPath().standardizedFileURL
+                guard let stamp = Self.fileStamp(for: file) else {
+                    let removed = lock.withLock { cache.removeValue(forKey: file.path) != nil }
+                    if removed { changedAny = true }
+                    continue
+                }
+                if let hit = lock.withLock({ cache[file.path] }), hit.stamp == stamp {
+                    if let s = hit.summary { out[sid] = s }
+                    continue
+                }
+                guard let data = try? Data(contentsOf: file) else { continue }
+                var parsed = Self.parse(data)
+                parsed?.modifiedAt = stamp.mtime
+                lock.withLock { cache[file.path] = Entry(stamp: stamp, summary: parsed) }
+                changedAny = true
+                if let parsed { out[sid] = parsed }
             }
-            if let hit = lock.withLock({ cache[file.path] }), hit.stamp == stamp {
-                if let s = hit.summary { out[sid] = s }
-                continue
+            if changedAny {
+                // Let the next catalog lookup rebuild its lightweight parent map from the warmed cache.
+                lock.withLock { catalogCaches[canonDir.path]?.checkedAt = .distantPast }
             }
-            guard let data = try? Data(contentsOf: file) else { continue }
-            var parsed = Self.parse(data)
-            parsed?.modifiedAt = stamp.mtime
-            lock.withLock { cache[file.path] = Entry(stamp: stamp, summary: parsed) }
-            if let parsed { out[sid] = parsed }
+            return out
         }
-        return out
+    }
+
+    /// Memory-only lookup against the already-populated catalog cache and live hook hints.
+    /// Safe for `@MainActor` hot paths: never performs disk I/O or waits on `ioLock`.
+    public func cachedParentLink(for sessionId: String, home: URL = Paths.home()) -> DeepSeekParentLink? {
+        cachedParentLink(for: sessionId, in: Self.sessionsDir(home: home))
+    }
+
+    public func cachedParentLink(for sessionId: String, in dir: URL) -> DeepSeekParentLink? {
+        guard Self.isSafeSessionId(sessionId) else { return nil }
+        let dirKey = Self.canonicalDir(dir).path
+        let (snap, hinted) = lock.withLock { (catalogCaches[dirKey], knownSubagentSet.contains(sessionId)) }
+        if let snap {
+            if let root = Self.walkRoot(from: sessionId, parentOf: snap.parentOf), root != sessionId {
+                return .root(root)
+            }
+            if snap.subagentIds.contains(sessionId) {
+                return .unresolvedSubagent
+            }
+        }
+        return hinted ? .unresolvedSubagent : nil
+    }
+
+    /// Refreshes the directory-wide `subagentCatalog` parent map (reusing per-file mtime/size stamps
+    /// so unchanged files require no JSON parsing).
+    public func refreshCatalog(home: URL = Paths.home()) {
+        _ = catalogSnapshot(in: Self.sessionsDir(home: home), useCache: false)
+    }
+
+    public func refreshCatalog(in dir: URL) {
+        _ = catalogSnapshot(in: dir, useCache: false)
+    }
+
+    /// Resolves `sessionId`'s root folding parent (walking multi-hop `subagentCatalog` chains),
+    /// or `.unresolvedSubagent` when `sessionId` is known to be a subagent whose parent catalog
+    /// is not on disk yet. Returns `nil` for top-level sessions (including ordinary user forks).
+    public func parentLink(for sessionId: String, home: URL = Paths.home(),
+                           useCache: Bool = true) -> DeepSeekParentLink? {
+        parentLink(for: sessionId, in: Self.sessionsDir(home: home), useCache: useCache)
+    }
+
+    public func parentLink(for sessionId: String, in dir: URL,
+                           useCache: Bool = true) -> DeepSeekParentLink? {
+        guard Self.isSafeSessionId(sessionId) else { return nil }
+        let snap = catalogSnapshot(in: dir, useCache: useCache)
+        if let root = Self.walkRoot(from: sessionId, parentOf: snap.parentOf), root != sessionId {
+            return .root(root)
+        }
+        let hinted = lock.withLock { knownSubagentSet.contains(sessionId) }
+        if hinted || snap.subagentIds.contains(sessionId) {
+            return .unresolvedSubagent
+        }
+        return nil
+    }
+
+    /// Returns the parent `subagentCatalog` metadata (`name`, `label`, `mode`) for `sessionId`, if any.
+    public func subagentEntry(for sessionId: String, home: URL = Paths.home(),
+                              useCache: Bool = true) -> DeepSeekSubagentEntry? {
+        subagentEntry(for: sessionId, in: Self.sessionsDir(home: home), useCache: useCache)
+    }
+
+    public func subagentEntry(for sessionId: String, in dir: URL,
+                              useCache: Bool = true) -> DeepSeekSubagentEntry? {
+        guard Self.isSafeSessionId(sessionId) else { return nil }
+        return catalogSnapshot(in: dir, useCache: useCache).childMeta[sessionId]
+    }
+
+    private static func walkRoot(from sessionId: String, parentOf: [String: String]) -> String? {
+        var cur = sessionId
+        var seen: Set<String> = [cur]
+        for _ in 0..<16 {
+            guard let next = parentOf[cur], !next.isEmpty else {
+                return cur == sessionId ? nil : cur
+            }
+            // A cycle has no root: refuse to emit a cyclic parent link.
+            guard seen.insert(next).inserted else { return nil }
+            cur = next
+        }
+        return nil
+    }
+
+    private func catalogSnapshot(in dir: URL, useCache: Bool) -> CatalogCache {
+        let canonDir = Self.canonicalDir(dir)
+        let dirKey = canonDir.path
+        if useCache, let hit = lock.withLock({ catalogCaches[dirKey] }),
+           Date().timeIntervalSince(hit.checkedAt) < Self.catalogTTL {
+            return hit
+        }
+
+        // Serialize directory scans so a slower build can never overwrite a newer snapshot or prune
+        // files added while it was running. Lock ordering: always `ioLock` before `lock`.
+        return ioLock.withLock {
+            let now = Date()
+            if useCache, let hit = lock.withLock({ catalogCaches[dirKey] }),
+               now.timeIntervalSince(hit.checkedAt) < Self.catalogTTL {
+                return hit
+            }
+
+            let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+            let urls = (try? FileManager.default.contentsOfDirectory(
+                at: canonDir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
+            )) ?? []
+
+            var stamps: [String: Stamp] = [:]
+            var files: [(sid: String, url: URL, stamp: Stamp)] = []
+            for rawURL in urls where rawURL.pathExtension == "json" {
+                let sid = rawURL.deletingPathExtension().lastPathComponent
+                let url = rawURL.resolvingSymlinksInPath().standardizedFileURL
+                guard Self.isSafeSessionId(sid),
+                      let rv = try? url.resourceValues(forKeys: Set(keys)),
+                      let mtime = rv.contentModificationDate,
+                      let size = rv.fileSize else { continue }
+                let stamp = Stamp(mtime: mtime, size: size)
+                stamps[url.path] = stamp
+                files.append((sid, url, stamp))
+            }
+
+            if let prev = lock.withLock({ catalogCaches[dirKey] }), prev.fileStamps == stamps {
+                var refreshed = prev
+                refreshed.checkedAt = now
+                lock.withLock { catalogCaches[dirKey] = refreshed }
+                return refreshed
+            }
+
+            var parentOf: [String: String] = [:]
+            var childMeta: [String: DeepSeekSubagentEntry] = [:]
+            var subagentIds: Set<String> = []
+
+            // Parse only files whose (mtime, size) is new or changed.
+            for item in files {
+                let summary: DeepSeekSummary?
+                if let hit = lock.withLock({ cache[item.url.path] }), hit.stamp == item.stamp {
+                    summary = hit.summary
+                } else if let data = try? Data(contentsOf: item.url) {
+                    var parsed = Self.parse(data)
+                    parsed?.modifiedAt = item.stamp.mtime
+                    lock.withLock { cache[item.url.path] = Entry(stamp: item.stamp, summary: parsed) }
+                    summary = parsed
+                } else {
+                    summary = nil
+                }
+                guard let summary else { continue }
+                if summary.isSubagent {
+                    subagentIds.insert(item.sid)
+                }
+                for child in summary.subagentChildren where child.id != item.sid {
+                    parentOf[child.id] = item.sid
+                    childMeta[child.id] = child
+                }
+            }
+
+            // Prune cache entries for files removed from this directory.
+            let prefix = dirKey.hasSuffix("/") ? dirKey : dirKey + "/"
+            lock.withLock {
+                for path in Array(cache.keys) where path.hasPrefix(prefix) && stamps[path] == nil {
+                    cache.removeValue(forKey: path)
+                }
+            }
+
+            let built = CatalogCache(
+                checkedAt: now,
+                fileStamps: stamps,
+                parentOf: parentOf,
+                childMeta: childMeta,
+                subagentIds: subagentIds
+            )
+            lock.withLock { catalogCaches[dirKey] = built }
+            return built
+        }
     }
 
     public static func parse(_ data: Data) -> DeepSeekSummary? {
@@ -144,6 +407,20 @@ public final class DeepSeekIndex: @unchecked Sendable {
         let contextWindow = positiveInt(pressure?["contextWindow"])
 
         let activeQuestions = rows["userQuestions"]?["val"]?["questions"]?["active"]?.array ?? []
+
+        let inherited = safeNonNegInt(record["identity"]?["inheritedEventCount"]) ?? 0
+        let subIdentity = rows["subagent"]?["val"]?["identity"]
+        let hasIdentity = subIdentity?.object != nil
+        let descSeq = safeNonNegInt(subIdentity?["seq"])
+        let descriptorSeen = rows["subagentTiming"]?["val"]?["descriptorSeen"]?.bool == true
+        // User forks of a subagent inherit the source's `subagent/descriptor` at `seq < inheritedEventCount`;
+        // match dsh's `session.isOwnSeq(identity.seq)` rule so ordinary user forks stay top-level.
+        let hasOwnIdentity = hasIdentity && (descSeq.map { $0 >= inherited } ?? (inherited == 0))
+        let hasOwnTiming = descriptorSeen && inherited == 0 && !hasIdentity
+        let isSubagent = hasOwnIdentity || hasOwnTiming
+        let subagentLabel = isSubagent ? TranscriptPeek.clip(cleanString(subIdentity?["label"])) : nil
+        let subagentChildren = parseSubagentCatalog(rows["subagentCatalog"]?["val"]?["head"])
+
         let summary = DeepSeekSummary(
             title: title,
             lastPrompt: lastPrompt,
@@ -157,9 +434,46 @@ public final class DeepSeekIndex: @unchecked Sendable {
             contextWindow: contextWindow,
             hasActiveQuestion: !activeQuestions.isEmpty,
             cwd: cwd,
-            createdAt: createdAt
+            createdAt: createdAt,
+            isSubagent: isSubagent,
+            subagentLabel: subagentLabel,
+            subagentChildren: subagentChildren
         )
         return summary == DeepSeekSummary() ? nil : summary
+    }
+
+    /// Walks dsh's persistent `ChunkedList<SubagentCatalogEvent>` (`head -> previous -> ...`)
+    /// and returns catalog entries in insertion order (oldest chunk first).
+    private static func parseSubagentCatalog(_ head: JSONValue?) -> [DeepSeekSubagentEntry] {
+        var chunks: [[JSONValue]] = []
+        var cur = head
+        for _ in 0..<128 {
+            guard let node = cur, node.object != nil else { break }
+            if let values = node["values"]?.array {
+                chunks.append(values)
+            }
+            cur = node["previous"]
+        }
+        var out: [DeepSeekSubagentEntry] = []
+        var seen: [String: Int] = [:]
+        for values in chunks.reversed() {
+            for item in values {
+                guard let childId = cleanString(item["childId"]), isSafeSessionId(childId) else { continue }
+                let entry = DeepSeekSubagentEntry(
+                    id: childId,
+                    name: cleanString(item["name"]),
+                    label: TranscriptPeek.clip(cleanString(item["label"])),
+                    mode: cleanString(item["mode"])
+                )
+                if let idx = seen[childId] {
+                    out[idx] = entry
+                } else {
+                    seen[childId] = out.count
+                    out.append(entry)
+                }
+            }
+        }
+        return out
     }
 
     static func isSafeSessionId(_ sid: String) -> Bool {

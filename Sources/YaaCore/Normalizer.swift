@@ -545,10 +545,24 @@ public enum Normalizer {
 
     // MARK: DeepSeek Harness (`dsh`)
 
+    /// Legacy `@deepseek-ai/dsh-hooks-claude-code` reports the child subagent's own session ID as
+    /// both `session_id` and `agent_id` on `SubagentStart` / `SubagentStop`. Returns that child ID
+    /// so the app can mark it as a subagent immediately without attaching it to itself.
+    public static func legacyDeepSeekSubagentId(_ env: HookEnvelope) -> String? {
+        guard env.agent == .deepseek else { return nil }
+        let p = env.payload
+        let evName = p["hook_event_name"]?.string ?? env.event
+        guard evName == "SubagentStart" || evName == "SubagentStop" else { return nil }
+        guard let sid = p["session_id"]?.string, !sid.isEmpty,
+              p["agent_id"]?.string == sid else { return nil }
+        return sid
+    }
+
     /// DeepSeek dsh native Cordis plugin emits `yaak`-shaped events (plus `reply`, `usage`,
     /// `subagent_start`, `subagent_stop`). Legacy Claude-shaped events from the old hooks bridge
     /// still route to `claudeSchema` so spooled or mid-upgrade events never drop.
     static func deepseekSchema(_ env: HookEnvelope) -> [AgentEvent] {
+        if legacyDeepSeekSubagentId(env) != nil { return [] }
         let p = env.payload
         if p["hook_event_name"] != nil || claudeEventNames.contains(env.event) {
             return claudeSchema(env)

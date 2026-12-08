@@ -298,6 +298,7 @@ final class AppModel {
             serverError = "History unavailable: \(error)"
         }
         syncAllAntigravityMetadata(alert: false)
+        syncAllDeepSeekSubagents()
         beginActivity()
         // Sessions that were live when the app quit may have ended meanwhile.
         tick()
@@ -763,11 +764,20 @@ final class AppModel {
         if env.agent == .custom, env.customFormat == nil, let reg = customAgent(for: env.customAgentId) {
             env.customFormat = reg.protocol
         }
+        if let subSid = Normalizer.legacyDeepSeekSubagentId(env) {
+            deepseekIndex.markKnownSubagent(subSid)
+            let subKey = SessionState.key(.deepseek, subSid)
+            if sessions[subKey] != nil {
+                linkParent(subKey)
+                syncDeepSeekMetadata(for: [subKey])
+            }
+            return subKey
+        }
         var key: String?
         for ev in Normalizer.normalize(env) {
             if case .backgroundStart = ev.kind, ev.agent == .claudeCode, !settings.claudeBackgroundAgents { continue }
             let sessionKey = SessionState.key(ev.agent, ev.sessionId, customAgentId: ev.customAgentId)
-            let hadParent = sessions[sessionKey]?.parentId != nil
+            let oldParent = sessions[sessionKey]?.parentId
             var scheduleAntigravityRecheck = false
             key = update(sessionKey, alert: alert) { old in
                 var base = old
@@ -812,13 +822,13 @@ final class AppModel {
                         ancestors: env.ancestorPids ?? [],
                         callerSessionId: env.callerSessionId,
                         among: sessions.values
-                    ) { self.antigravityParentKey(forSessionKey: $0) }
+                    ) { self.indexParentKey(forSessionKey: $0) }
                 }
                 if s.agent == .antigravity {
                     if s.parentId == nil, let root = antigravityIndex.rootParentId(for: s), root != s.sessionId {
                         let dbParent = SessionState.key(.antigravity, root)
                         s.parentId = CallerLink.rootCaller(from: dbParent, excluding: s.id, among: sessions.values) {
-                            self.antigravityParentKey(forSessionKey: $0)
+                            self.indexParentKey(forSessionKey: $0)
                         }
                     }
                     if let summary = antigravityIndex.summary(for: s) {
@@ -833,12 +843,17 @@ final class AppModel {
                         }
                     }
                 }
+                if s.agent == .deepseek, s.parentId == nil || s.parentId == DeepSeekIndex.unresolvedParentKey {
+                    if let pk = deepSeekParentKey(for: s), pk != s.parentId, pk != s.id {
+                        s.parentId = pk
+                    }
+                }
                 if env.calledByAgent == true || (env.callerSessionId != nil && env.callerSessionId != s.id) {
                     s.calledByAgent = true
                 }
                 return s
             }
-            if !hadParent, let pk = sessions[sessionKey]?.parentId {
+            if let pk = sessions[sessionKey]?.parentId, pk != oldParent {
                 reparentChildren(of: sessionKey, to: pk)
             }
             if scheduleAntigravityRecheck {
@@ -859,7 +874,8 @@ final class AppModel {
             }
         }
         if env.agent == .deepseek, let key,
-           ["session_start", "prompt", "turn_end", "title", "SessionStart", "UserPromptSubmit", "Stop"].contains(env.event) {
+           ["session_start", "prompt", "turn_end", "title", "SessionStart", "UserPromptSubmit", "Stop"].contains(env.event)
+               || sessions[key]?.parentId == DeepSeekIndex.unresolvedParentKey {
             syncDeepSeekMetadata(for: [key])
         }
         return key
@@ -1023,7 +1039,9 @@ final class AppModel {
             let k = SessionState.key(ev.agent, ev.sessionId)
             update(k, alert: sessions[k].map { !$0.hooked } ?? false) { SessionReducer.apply(ev, to: $0) }
         }
-        for s in sessions.values where s.parentId == nil && s.status != .ended { linkParent(s.id) }
+        for s in sessions.values where (s.parentId == nil || (s.agent == .deepseek && s.parentId == DeepSeekIndex.unresolvedParentKey)) && s.status != .ended {
+            linkParent(s.id)
+        }
         syncAllAntigravityMetadata(alert: true)
         dropUnlistedTasks()
         // Titles for every live session; for unhooked ones also the latest prompt and reply.
@@ -1051,6 +1069,17 @@ final class AppModel {
                     setPeek(s.id, peek)
                 }
             default: break
+            }
+        }
+        // Folded/unresolved DeepSeek subagents sit outside `activeSessions`; keep their parent links,
+        // titles, and stale-turn reconciliation refreshing while active/stuck/waiting or recent.
+        for s in sessions.values where s.agent == .deepseek && s.dismissedAt == nil && s.parentId != nil {
+            let needsLiveCheck = s.status == .running || s.status == .stuck || s.status == .needsInput
+            let isRecent = now.timeIntervalSince(s.lastEventAt) < 600
+            if needsLiveCheck
+                || (s.parentId == DeepSeekIndex.unresolvedParentKey && isRecent)
+                || (s.peek?.title == nil && isRecent) {
+                deepseekKeys.append(s.id)
             }
         }
         if !cursorKeys.isEmpty { syncCursorMetadata(for: cursorKeys) }
@@ -1368,10 +1397,12 @@ final class AppModel {
     /// Transcripts already read for a parent link (the header is written once, at start).
     @ObservationIgnored private var linkChecked: Set<String> = []
 
-    /// Links a sub-agent session to its parent (from pi's transcript header or Antigravity's
-    /// `conversation_summaries.db`).
+    /// Links a sub-agent session to its parent (from pi's transcript header, Antigravity's
+    /// `conversation_summaries.db`, or DeepSeek dsh's `session_projcache`).
     private func linkParent(_ key: String) {
-        guard !linkChecked.contains(key), let s = sessions[key], s.parentId == nil else { return }
+        guard !linkChecked.contains(key), let s = sessions[key] else { return }
+        let needsLink = s.parentId == nil || (s.agent == .deepseek && s.parentId == DeepSeekIndex.unresolvedParentKey)
+        guard needsLink else { return }
         switch s.agent {
         case .pi:
             guard let path = s.transcriptPath else { return }
@@ -1395,8 +1426,18 @@ final class AppModel {
             guard let root = antigravityIndex.rootParentId(for: s), root != s.sessionId else { return }
             let dbParent = SessionState.key(.antigravity, root)
             guard let pk = CallerLink.rootCaller(from: dbParent, excluding: key, among: sessions.values, resolveParent: {
-                self.antigravityParentKey(forSessionKey: $0)
+                self.indexParentKey(forSessionKey: $0)
             }) else { return }
+            update(key, alert: false) { s in
+                guard var s else { return nil }
+                s.parentId = pk
+                return s
+            }
+            reparentChildren(of: key, to: pk)
+        case .deepseek:
+            // Don't cache negative results in `linkChecked` so a subagent whose parent's
+            // `subagentCatalog` flushes a few seconds later still upgrades cleanly.
+            guard let pk = deepSeekParentKey(for: s), pk != s.parentId, pk != key else { return }
             update(key, alert: false) { s in
                 guard var s else { return nil }
                 s.parentId = pk
@@ -1406,6 +1447,13 @@ final class AppModel {
         default:
             return
         }
+    }
+
+    /// Resolves a session key's disk-indexed parent key (Antigravity `conversation_summaries.db` or
+    /// DeepSeek `session_projcache`) so nested subagents and tool-invoked CLI agents fold directly
+    /// under the visible top-level card.
+    private func indexParentKey(forSessionKey key: String) -> String? {
+        antigravityParentKey(forSessionKey: key) ?? deepSeekParentKey(forSessionKey: key)
     }
 
     /// Resolves an Antigravity session key (`antigravity:<uuid>`) to its root folding parent key
@@ -1422,10 +1470,90 @@ final class AppModel {
         return SessionState.key(.antigravity, root)
     }
 
+    /// Resolves a DeepSeek session key (`deepseek:<id>`) to its concrete root parent key from the
+    /// already-cached `session_projcache` index (memory-only; omits unresolved sentinels so
+    /// `CallerLink` stops cleanly).
+    private func deepSeekParentKey(forSessionKey key: String) -> String? {
+        let prefix = "\(AgentKind.deepseek.rawValue):"
+        guard key.hasPrefix(prefix) else { return nil }
+        let sid = String(key.dropFirst(prefix.count))
+        guard !sid.isEmpty,
+              case .root(let root) = deepseekIndex.cachedParentLink(for: sid),
+              root != sid else { return nil }
+        return SessionState.key(.deepseek, root)
+    }
+
+    /// Resolves a DeepSeek session's folding parent key from the memory-only index cache (real root
+    /// parent, or sentinel while the parent's `subagentCatalog` has not flushed yet). Disk refreshes
+    /// run off the main thread in `syncDeepSeekMetadata(for:)` and once at startup.
+    private func deepSeekParentKey(for s: SessionState) -> String? {
+        resolveDeepSeekParentKey(link: deepseekIndex.cachedParentLink(for: s.sessionId), for: s)
+    }
+
+    private func resolveDeepSeekParentKey(link: DeepSeekParentLink?, for s: SessionState) -> String? {
+        switch link {
+        case .root(let rootId):
+            guard rootId != s.sessionId else { return nil }
+            let dbParent = SessionState.key(.deepseek, rootId)
+            return CallerLink.rootCaller(from: dbParent, excluding: s.id, among: sessions.values) {
+                self.indexParentKey(forSessionKey: $0)
+            }
+        case .unresolvedSubagent:
+            return s.parentId == nil ? DeepSeekIndex.unresolvedParentKey : nil
+        case nil:
+            return nil
+        }
+    }
+
+    /// Links any existing DeepSeek subagent sessions from `~/.dsh/storages/session_projcache` on
+    /// startup before the first frame and before `beginActivity()`. Mutates `sessions` directly +
+    /// `markUnsaved` without calling `record()` so `meta["heartbeat"]` stays intact for `beginActivity()`.
+    private func syncAllDeepSeekSubagents() {
+        guard sessions.values.contains(where: { $0.agent == .deepseek }) else { return }
+        deepseekIndex.refreshCatalog()
+        for key in Array(sessions.keys) {
+            guard var s = sessions[key], s.agent == .deepseek else { continue }
+            var changed = false
+            let oldParent = s.parentId
+            if s.parentId == nil || s.parentId == DeepSeekIndex.unresolvedParentKey,
+               let pk = deepSeekParentKey(for: s), pk != s.parentId, pk != key {
+                s.parentId = pk
+                s.unreadSince = nil
+                changed = true
+            }
+            if s.parentId != nil {
+                let summary = deepseekIndex.summaries(for: [s.sessionId])[s.sessionId]
+                let entry = deepseekIndex.subagentEntry(for: s.sessionId, useCache: true)
+                if let title = DeepSeekIndex.preferredTitle(summary: summary, catalogEntry: entry, isSubagent: true),
+                   title != s.peek?.title {
+                    var peek = s.peek ?? TranscriptPeek()
+                    peek.title = title
+                    s.peek = peek
+                    changed = true
+                }
+            }
+            if changed {
+                sessions[key] = s
+                markUnsaved(key)
+                if let pk = s.parentId, pk != oldParent, pk != DeepSeekIndex.unresolvedParentKey {
+                    for child in sessions.values where child.parentId == key && child.id != pk {
+                        var updatedChild = child
+                        updatedChild.parentId = pk
+                        updatedChild.unreadSince = nil
+                        sessions[child.id] = updatedChild
+                        markUnsaved(child.id)
+                    }
+                }
+            }
+        }
+    }
+
     /// Keeps sub-agent nesting one level deep when a session that already had children is itself
     /// folded under a root parent (e.g. an Antigravity subagent that ran `claude -p`).
+    /// Never reparents children onto `DeepSeekIndex.unresolvedParentKey`, so they stay attached to
+    /// `oldParent` until `oldParent` resolves to its real root.
     private func reparentChildren(of oldParent: String, to rootParent: String) {
-        guard oldParent != rootParent else { return }
+        guard oldParent != rootParent, rootParent != DeepSeekIndex.unresolvedParentKey else { return }
         for child in sessions.values where child.parentId == oldParent && child.id != rootParent {
             update(child.id, alert: false) { s in
                 guard var s, s.parentId == oldParent else { return nil }
@@ -1557,97 +1685,134 @@ final class AppModel {
         let home = Paths.home()
         let ids = pairs.map(\.sessionId)
         peekQueue.async { [weak self] in
+            index.refreshCatalog(home: home)
             let summaries = index.summaries(for: ids, home: home)
+            var links: [String: DeepSeekParentLink] = [:]
+            var catalogEntries: [String: DeepSeekSubagentEntry] = [:]
+            for sid in ids {
+                if let link = index.parentLink(for: sid, home: home, useCache: true) {
+                    links[sid] = link
+                }
+                if let entry = index.subagentEntry(for: sid, home: home, useCache: true) {
+                    catalogEntries[sid] = entry
+                }
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.deepseekSyncInFlight = false
                     let now = Date()
                     for (key, sid) in pairs {
-                        guard let summary = summaries[sid], self.sessions[key] != nil else { continue }
+                        let summary = summaries[sid]
+                        let link = links[sid]
+                        let catalogEntry = catalogEntries[sid]
+                        guard summary != nil || link != nil || catalogEntry != nil, self.sessions[key] != nil else { continue }
+                        let oldParent = self.sessions[key]?.parentId
                         self.update(key, alert: false) { cur in
                             guard var cur else { return nil }
                             var changed = false
-                            let cacheIsFresh = summary.modifiedAt.map { $0 >= cur.lastEventAt } ?? false
+                            if cur.parentId == nil || cur.parentId == DeepSeekIndex.unresolvedParentKey,
+                               let pk = self.resolveDeepSeekParentKey(link: link, for: cur),
+                               pk != cur.parentId, pk != cur.id {
+                                cur.parentId = pk
+                                changed = true
+                            }
+                            let isSub = cur.parentId != nil || summary?.isSubagent == true
+                            let desiredTitle = DeepSeekIndex.preferredTitle(
+                                summary: summary,
+                                catalogEntry: catalogEntry,
+                                isSubagent: isSub
+                            )
+                            let hasCleanSubagentTitle = isSub
+                                && (summary?.subagentLabel != nil || catalogEntry?.label != nil || catalogEntry?.name != nil)
+                            let cacheIsFresh = summary?.modifiedAt.map { $0 >= cur.lastEventAt } ?? false
 
                             var peek = cur.peek ?? TranscriptPeek()
                             var peekChanged = false
-                            if let t = summary.title, t != peek.title, peek.title == nil || cacheIsFresh {
+                            if let t = desiredTitle, t != peek.title,
+                               peek.title == nil || cacheIsFresh || hasCleanSubagentTitle {
                                 peek.title = t
                                 peekChanged = true
                             }
-                            // Only backfill truncated cache prompt/reply when live hook events did not supply them,
-                            // and never leak an older turn's response while a newer turn is running.
-                            let hasTurnPrompt = cur.turns.contains { !$0.prompt.isEmpty }
-                            if let p = summary.lastPrompt, !hasTurnPrompt,
-                               peek.lastPrompt == nil || (cacheIsFresh && peek.lastPrompt != p) {
-                                peek.lastPrompt = p
-                                peekChanged = true
-                            }
-                            if let r = summary.lastReply,
-                               cur.turns.last?.lastMessage == nil,
-                               peek.lastReply == nil,
-                               cur.status == .idle || cacheIsFresh {
-                                peek.lastReply = r
-                                peekChanged = true
+                            if let summary {
+                                // Only backfill truncated cache prompt/reply when live hook events did not supply them,
+                                // and never leak an older turn's response while a newer turn is running.
+                                let hasTurnPrompt = cur.turns.contains { !$0.prompt.isEmpty }
+                                if let p = summary.lastPrompt, !hasTurnPrompt,
+                                   peek.lastPrompt == nil || (cacheIsFresh && peek.lastPrompt != p) {
+                                    peek.lastPrompt = p
+                                    peekChanged = true
+                                }
+                                if let r = summary.lastReply,
+                                   cur.turns.last?.lastMessage == nil,
+                                   peek.lastReply == nil,
+                                   cur.status == .idle || cacheIsFresh {
+                                    peek.lastReply = r
+                                    peekChanged = true
+                                }
                             }
                             if peekChanged {
                                 cur.peek = peek == TranscriptPeek() ? nil : peek
                                 changed = true
                             }
 
-                            let sumTotal = summary.totalTokens
-                            if cur.usage == nil {
-                                if sumTotal > 0 {
-                                    // Align startedAt with dsh's creation time so Activity.tokenDelta treats
-                                    // historical totals from a resumed session as baseline, not a live spike.
-                                    if let createdAt = summary.createdAt, createdAt < cur.startedAt {
-                                        cur.startedAt = createdAt
+                            if let summary {
+                                let sumTotal = summary.totalTokens
+                                if cur.usage == nil {
+                                    if sumTotal > 0 {
+                                        // Align startedAt with dsh's creation time so Activity.tokenDelta treats
+                                        // historical totals from a resumed session as baseline, not a live spike.
+                                        if let createdAt = summary.createdAt, createdAt < cur.startedAt {
+                                            cur.startedAt = createdAt
+                                            changed = true
+                                        }
+                                        var u = Usage()
+                                        u.input = summary.inputTokens ?? 0
+                                        u.output = summary.outputTokens ?? 0
+                                        u.cacheRead = summary.cacheReadTokens ?? 0
+                                        u.cacheWrite = summary.cacheWriteTokens ?? 0
+                                        if let ctx = summary.contextUsed, ctx > 0 { u.context = ctx }
+                                        if let win = summary.contextWindow, win > 0 { u.contextWindow = win }
+                                        cur.usage = u
                                         changed = true
                                     }
-                                    var u = Usage()
-                                    u.input = summary.inputTokens ?? 0
-                                    u.output = summary.outputTokens ?? 0
-                                    u.cacheRead = summary.cacheReadTokens ?? 0
-                                    u.cacheWrite = summary.cacheWriteTokens ?? 0
-                                    if let ctx = summary.contextUsed, ctx > 0 { u.context = ctx }
-                                    if let win = summary.contextWindow, win > 0 { u.contextWindow = win }
-                                    cur.usage = u
-                                    changed = true
+                                } else if var u = cur.usage {
+                                    // Keep live hook-accumulated token totals; only supplement context-window figures.
+                                    if let ctx = summary.contextUsed, ctx > 0, u.context == 0 || cacheIsFresh {
+                                        u.context = ctx
+                                    }
+                                    if let win = summary.contextWindow, win > 0 {
+                                        u.contextWindow = win
+                                    }
+                                    if cur.usage != u {
+                                        cur.usage = u
+                                        changed = true
+                                    }
                                 }
-                            } else if var u = cur.usage {
-                                // Keep live hook-accumulated token totals; only supplement context-window figures.
-                                if let ctx = summary.contextUsed, ctx > 0, u.context == 0 || cacheIsFresh {
-                                    u.context = ctx
-                                }
-                                if let win = summary.contextWindow, win > 0 {
-                                    u.contextWindow = win
-                                }
-                                if cur.usage != u {
-                                    cur.usage = u
-                                    changed = true
-                                }
-                            }
 
-                            // Reconcile a turn that already finished in dsh (e.g. while YaaKanban was closed
-                            // or before hooks attached) using the cache file's real mtime, without stomping
-                            // a freshly active turn or an open question.
-                            if summary.turnOpen == false,
-                               !summary.hasActiveQuestion,
-                               let mtime = summary.modifiedAt,
-                               mtime > cur.lastEventAt.addingTimeInterval(1),
-                               cur.status == .stuck
-                                   || ((cur.status == .running || cur.status == .needsInput) && now.timeIntervalSince(cur.lastEventAt) > 15) {
-                                let settledAt = max(mtime, cur.turns.last?.startedAt ?? mtime)
-                                let ev = AgentEvent(agent: .deepseek, sessionId: cur.sessionId, at: settledAt, kind: .statusSnapshot(.idle))
-                                let next = SessionReducer.apply(ev, to: cur)
-                                if next != cur {
-                                    cur = next
-                                    changed = true
+                                // Reconcile a turn that already finished in dsh (e.g. while YaaKanban was closed
+                                // or before hooks attached) using the cache file's real mtime, without stomping
+                                // a freshly active turn or an open question.
+                                if summary.turnOpen == false,
+                                   !summary.hasActiveQuestion,
+                                   let mtime = summary.modifiedAt,
+                                   mtime > cur.lastEventAt.addingTimeInterval(1),
+                                   cur.status == .stuck
+                                       || ((cur.status == .running || cur.status == .needsInput) && now.timeIntervalSince(cur.lastEventAt) > 15) {
+                                    let settledAt = max(mtime, cur.turns.last?.startedAt ?? mtime)
+                                    let ev = AgentEvent(agent: .deepseek, sessionId: cur.sessionId, at: settledAt, kind: .statusSnapshot(.idle))
+                                    let next = SessionReducer.apply(ev, to: cur)
+                                    if next != cur {
+                                        cur = next
+                                        changed = true
+                                    }
                                 }
                             }
 
                             return changed ? cur : nil
+                        }
+                        if let pk = self.sessions[key]?.parentId, pk != oldParent {
+                            self.reparentChildren(of: key, to: pk)
                         }
                     }
                     if !self.pendingDeepSeekSyncKeys.isEmpty { self.syncDeepSeekMetadata(for: []) }
@@ -1709,12 +1874,17 @@ final class AppModel {
     private(set) var acknowledged: [String: Date] = [:]
 
     func jump(_ key: String) {
-        acknowledged[key] = Date()
-        // A sub-agent has no window of its own; it runs inside its parent's.
-        if let p = sessions[key]?.parentId, sessions[p] != nil { return jump(p) }
-        markRead(key)
-        guard let s = sessions[key] else { return }
-        record([ActivityRow(at: Date(), session: key, kind: .focus)])
+        // A sub-agent has no window of its own; walk parent links iteratively (cycle-safe) to its root.
+        var targetKey = key
+        var seen: Set<String> = [targetKey]
+        acknowledged[targetKey] = Date()
+        while let p = sessions[targetKey]?.parentId, sessions[p] != nil, seen.insert(p).inserted {
+            targetKey = p
+            acknowledged[targetKey] = Date()
+        }
+        markRead(targetKey)
+        guard let s = sessions[targetKey] else { return }
+        record([ActivityRow(at: Date(), session: targetKey, kind: .focus)])
         let agTarget = antigravityJumpTarget(for: s)
         guard Self.isGone(s) else { telemetry.count(.jump(s.terminal)); jumper.jump(to: s, antigravityTarget: agTarget); return }
         let agentName = displayName(for: s)
