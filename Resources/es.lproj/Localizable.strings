@@ -73,10 +73,7 @@
 /* Cline.swift */
 "Cline's hooks in VS Code follow its “Enable Hooks” switch (on by default). Cline has no permission-request hook, so approvals still happen in Cline. A task that errors in VS Code fires no hook, so its card ends only when stuck detection kicks in." = "Los hooks de Cline en VS Code dependen de su interruptor «Enable Hooks» (activado por omisión). Cline no tiene hook de solicitud de permisos, así que las aprobaciones se siguen haciendo en Cline. Una tarea que falla en VS Code no activa ningún hook, así que su tarjeta solo finaliza cuando actúa la detección de atascos.";
 /* DeepSeek.swift */
-"dsh hooks are an experimental interface: no approvals, no session-end event, and no transcript." = "Los hooks de dsh son una interfaz experimental: sin aprobaciones, sin evento de fin de sesión y sin transcripción.";
-"In a terminal, run: dsh plugin --profile web add file:%@" = "En un terminal, ejecuta: dsh plugin --profile web add file:%@";
-"For another profile, replace web with its name (headless, acp…); add it once for each profile you use." = "Para otro perfil, sustituye web por su nombre (headless, acp…); añádelo una vez por cada perfil que uses.";
-"Restart dsh, then come back here." = "Reinicia dsh, vuelve aquí.";
+"Running dsh web sessions pick up the plugin automatically. Approvals are notify-only." = "Las sesiones de dsh web en ejecución cargan el plugin automáticamente. Las aprobaciones son solo de aviso.";
 /* Hermes.swift */
 "Before Hermes first runs a new hook, it asks you in the terminal to allow each one." = "Antes de ejecutar un hook nuevo por primera vez, Hermes te pide en el terminal que permitas cada uno.";
 "Run hermes once in a terminal." = "Ejecuta hermes una vez en un terminal.";
@@ -246,6 +243,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · Código abierto bajo GPL-3.0";
 "%lld h" = "%lld h";
 "%lld h %lld min" = "%lld h %lld min";
+"%lld d" = "%lld d";
 "%@ uninstalled." = "%@ desinstalado.";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "%@ instalado. Las sesiones que inicies a partir de ahora informarán a YaaKanban; reinicia las que ya están en marcha.";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%@ instalado. Aún tienes que aprobarlo en %@; los pasos están arriba.";
@@ -362,6 +360,8 @@
 "Needs your input" = "Necesita tu respuesta";
 "No progress" = "Sin avances";
 "Agent asked a question" = "El agente ha hecho una pregunta";
+"Plan ready for review" = "Plan listo para revisar";
+"Review plan: %@" = "Revisar plan: %@";
 
 /* Names */
 "YaaKanban" = "YaaKanban";
@@ -569,3 +569,5 @@
 "No sessions yet" = "Sin sesiones aún";
 "1 session · %lld active" = "1 sesión · %lld activas";
 "%lld sessions · %lld active" = "%lld sesiones · %lld activas";
+"Run `dsh web` to reopen this session in your browser." = "Ejecuta `dsh web` para volver a abrir esta sesión en tu navegador.";
+"Copy `dsh web`" = "Copiar `dsh web`";

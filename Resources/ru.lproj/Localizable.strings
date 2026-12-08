@@ -73,10 +73,7 @@
 /* Cline.swift */
 "Cline's hooks in VS Code follow its “Enable Hooks” switch (on by default). Cline has no permission-request hook, so approvals still happen in Cline. A task that errors in VS Code fires no hook, so its card ends only when stuck detection kicks in." = "Хуки Cline в VS Code подчиняются переключателю «Enable Hooks» (по умолчанию включен). У Cline нет хука запроса разрешений, поэтому одобрять по-прежнему нужно в Cline. Задача, завершившаяся ошибкой в VS Code, не вызывает хук, поэтому ее карточка завершится только по срабатыванию обнаружения зависаний.";
 /* DeepSeek.swift */
-"dsh hooks are an experimental interface: no approvals, no session-end event, and no transcript." = "Хуки dsh — экспериментальный интерфейс: нет одобрений, события завершения сеанса и транскрипта.";
-"In a terminal, run: dsh plugin --profile web add file:%@" = "В терминале выполните: dsh plugin --profile web add file:%@";
-"For another profile, replace web with its name (headless, acp…); add it once for each profile you use." = "Для другого профиля замените web на его имя (headless, acp…); добавьте по разу для каждого используемого профиля.";
-"Restart dsh, then come back here." = "Перезапустите dsh, затем вернитесь сюда.";
+"Running dsh web sessions pick up the plugin automatically. Approvals are notify-only." = "Запущенные сеансы dsh web подхватывают плагин автоматически. Одобрения работают только как уведомления.";
 /* Hermes.swift */
 "Before Hermes first runs a new hook, it asks you in the terminal to allow each one." = "Перед первым запуском нового хука Hermes спрашивает в терминале разрешение для каждого из них.";
 "Run hermes once in a terminal." = "Запустите hermes один раз в терминале.";
@@ -246,6 +243,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · Открытый код под GPL-3.0";
 "%lld h" = "%lld ч";
 "%lld h %lld min" = "%1$lld ч %2$lld мин";
+"%lld d" = "%lld д";
 "%@ uninstalled." = "%@: удалено.";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "%@: установлено. Сессии, запущенные с этого момента, будут видны в YaaKanban; уже запущенные перезапустите.";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%1$@: установлено. Осталось одобрить в %2$@; инструкции выше.";
@@ -362,6 +360,8 @@
 "Needs your input" = "Нужен ваш ввод";
 "No progress" = "Нет прогресса";
 "Agent asked a question" = "Агент задал вопрос";
+"Plan ready for review" = "План готов к проверке";
+"Review plan: %@" = "Проверить план: %@";
 
 /* Names */
 "YaaKanban" = "YaaKanban";
@@ -569,3 +569,5 @@
 "No sessions yet" = "Сеансов пока нет";
 "1 session · %lld active" = "1 сеанс · %lld активн.";
 "%lld sessions · %lld active" = "%lld сеанс. · %lld активн.";
+"Run `dsh web` to reopen this session in your browser." = "Запустите `dsh web`, чтобы снова открыть эту сессию в браузере.";
+"Copy `dsh web`" = "Скопировать `dsh web`";

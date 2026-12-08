@@ -79,7 +79,7 @@ there (a `.yaak.bak` backup is made first):
 | OpenCode | `~/.config/opencode/plugins/yaakanban.ts` |
 | pi | `~/.pi/agent/extensions/yaakanban.ts` |
 | Hermes | `~/.hermes/config.yaml` (Hermes asks to allow each hook on first run) |
-| DeepSeek dsh | `~/.dsh/yaakanban/` bundle, added to each dsh profile |
+| DeepSeek dsh | `~/.dsh/yaakanban/plugin.mjs` loaded via `~/.dsh/cordis.patch.yml` (one-click, hot-reloads in `dsh web`) |
 | Qwen Code | `~/.qwen/settings.json` |
 | Droid | `~/.factory/hooks.json` (or `settings.json` `hooks` when that is where they live) |
 | Copilot CLI | `~/.copilot/hooks/yaak.json` |

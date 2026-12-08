@@ -138,8 +138,8 @@ public enum Activity {
         let before: Int
         if let o = old?.usage { before = work(o) }
         // The first tally of a session seen from its start counts in full; of an older one it is
-        // only the baseline.
-        else if now.timeIntervalSince(new.startedAt) < freshSession { before = 0 }
+        // only the baseline. Hook-reported usage (Cursor) is already a live turn delta, not a backfill.
+        else if new.agent == .cursor || now.timeIntervalSince(new.startedAt) < freshSession { before = 0 }
         else { return nil }
         let d = work(u) - before
         return d > 0 ? d : nil

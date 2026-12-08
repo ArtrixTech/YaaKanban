@@ -238,7 +238,13 @@ public enum CallerLink {
         var cur = start
         var seen: Set<String> = [selfId, cur]
         for _ in 0..<8 {
-            let next = byId[cur]?.parentId ?? resolveParent(cur)
+            let stored = byId[cur]?.parentId
+            let next: String?
+            if let stored, stored != DeepSeekIndex.unresolvedParentKey {
+                next = stored
+            } else {
+                next = resolveParent(cur) ?? stored
+            }
             guard let next, !next.isEmpty, seen.insert(next).inserted else { break }
             cur = next
         }
@@ -308,6 +314,11 @@ public struct AgentEvent: Equatable, Sendable {
         /// Claude Code moved the conversation into a background job (`/bg`), which goes on as a
         /// session of its own; this one gets no Stop or SessionEnd.
         case parked(jobId: String)
+        /// Incremental token usage reported directly by a hook (e.g. Cursor's `stop` payload).
+        case usageDelta(input: Int, output: Int, cacheRead: Int, cacheWrite: Int)
+        /// Live assistant text emitted mid-turn (e.g. DeepSeek dsh `assistant/message`) so cards
+        /// show current progress instead of bare "Thinking…".
+        case replyPreview(String)
     }
 
     public var agent: AgentKind
@@ -587,6 +598,11 @@ public struct SessionState: Codable, Equatable, Identifiable, Sendable {
         if isAntigravityApp || isCodexApp {
             return !isHostAppRunning()
         }
+        // DeepSeek dsh web sessions outlive individual server PIDs across restarts whenever a live
+        // `dsh web` server (or Desktop app) is running.
+        if agent == .deepseek, isHostAppRunning() {
+            return false
+        }
         return agentPid.map { !isProcessAlive($0) } ?? false
     }
 
@@ -631,6 +647,15 @@ public enum Attention {
     public static let flashAfter: TimeInterval = 30
     /// A reviewed turn with nothing after it starts turning blue after this long.
     public static let staleAfter: TimeInterval = 10 * 60
+    /// Allowed reviewed-session retention choices, in minutes: 4, 8, 12 or 24 hours, or 2 or 3 days.
+    public static let retentionChoices: [Double] = [240, 480, 720, 1440, 2880, 4320]
+    /// Default reviewed-session retention, in minutes (24 hours).
+    public static let defaultRetentionMinutes: Double = 1440
+
+    /// Snaps a stored retention value (in minutes) to the nearest supported choice.
+    public static func snapRetention(_ minutes: Double) -> Double {
+        retentionChoices.min { abs($0 - minutes) < abs($1 - minutes) } ?? defaultRetentionMinutes
+    }
 
     /// Whether a session waiting on the user should flash: it has waited `after` since it
     /// started waiting, and the user has not clicked it since.

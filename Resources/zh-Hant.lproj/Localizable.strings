@@ -73,10 +73,7 @@
 /* Cline.swift */
 "Cline's hooks in VS Code follow its “Enable Hooks” switch (on by default). Cline has no permission-request hook, so approvals still happen in Cline. A task that errors in VS Code fires no hook, so its card ends only when stuck detection kicks in." = "Cline 在 VS Code 中的 hook 受「Enable Hooks」開關控制（預設開啟）。Cline 沒有權限請求 hook，因此仍需在 Cline 中核准。VS Code 中出錯的任務不會觸發 hook，卡片要等到卡住偵測生效才會結束。";
 /* DeepSeek.swift */
-"dsh hooks are an experimental interface: no approvals, no session-end event, and no transcript." = "dsh 的 hook 是實驗性介面：沒有核准、工作階段結束事件，也沒有 transcript。";
-"In a terminal, run: dsh plugin --profile web add file:%@" = "在終端機中執行：dsh plugin --profile web add file:%@";
-"For another profile, replace web with its name (headless, acp…); add it once for each profile you use." = "若使用其他 profile，將 web 換成它的名稱（headless、acp…）；每個使用的 profile 都要加入一次。";
-"Restart dsh, then come back here." = "重新啟動 dsh，再回到這裡即可。";
+"Running dsh web sessions pick up the plugin automatically. Approvals are notify-only." = "正在執行的 dsh web 工作階段會自動載入此外掛；權限核准為僅提醒模式。";
 /* Hermes.swift */
 "Before Hermes first runs a new hook, it asks you in the terminal to allow each one." = "Hermes 第一次執行新的 hook 前，會在終端機中逐一詢問你是否允許。";
 "Run hermes once in a terminal." = "在終端機中執行一次 hermes。";
@@ -246,6 +243,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · 以 GPL-3.0 開放原始碼發布";
 "%lld h" = "%lld 小時";
 "%lld h %lld min" = "%lld 小時 %lld 分";
+"%lld d" = "%lld 天";
 "%@ uninstalled." = "已解除安裝 %@。";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "已安裝 %@。從現在起新開的工作階段會回報給 YaaKanban；正在執行的需要重新啟動。";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%1$@ 已安裝。你仍需在 %2$@ 中授權，步驟請見上方。";
@@ -362,6 +360,8 @@
 "Needs your input" = "需要你的輸入";
 "No progress" = "沒有進展";
 "Agent asked a question" = "Agent 提出了一個問題";
+"Plan ready for review" = "計畫已就緒，等待審閱";
+"Review plan: %@" = "審閱計畫：%@";
 
 /* Names */
 "YaaKanban" = "YaaKanban";
@@ -569,3 +569,5 @@
 "No sessions yet" = "尚無工作階段";
 "1 session · %lld active" = "1 個工作階段 · %lld 個活躍";
 "%lld sessions · %lld active" = "%lld 個工作階段 · %lld 個活躍";
+"Run `dsh web` to reopen this session in your browser." = "執行 `dsh web` 以在瀏覽器中重新開啟此工作階段。";
+"Copy `dsh web`" = "複製 `dsh web`";

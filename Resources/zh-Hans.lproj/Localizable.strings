@@ -73,10 +73,7 @@
 /* Cline.swift */
 "Cline's hooks in VS Code follow its “Enable Hooks” switch (on by default). Cline has no permission-request hook, so approvals still happen in Cline. A task that errors in VS Code fires no hook, so its card ends only when stuck detection kicks in." = "Cline 在 VS Code 里的 hook 受「Enable Hooks」开关控制（默认开）。Cline 没有权限请求 hook，批准仍在 Cline 里做。VS Code 里任务出错不会触发 hook，卡片要等卡住检测才结束。";
 /* DeepSeek.swift */
-"dsh hooks are an experimental interface: no approvals, no session-end event, and no transcript." = "dsh 的 hook 是实验性接口：没有审批、会话结束事件，也没有 transcript。";
-"In a terminal, run: dsh plugin --profile web add file:%@" = "在终端里运行：dsh plugin --profile web add file:%@";
-"For another profile, replace web with its name (headless, acp…); add it once for each profile you use." = "用别的 profile 就把 web 换成它的名字（headless、acp…）；每个要用的 profile 都加一次。";
-"Restart dsh, then come back here." = "重启 dsh，回到这里即可。";
+"Running dsh web sessions pick up the plugin automatically. Approvals are notify-only." = "正在运行的 dsh web 会话会自动加载此插件；权限审批为仅提醒模式。";
 /* Hermes.swift */
 "Before Hermes first runs a new hook, it asks you in the terminal to allow each one." = "Hermes 第一次运行新 hook 前会在终端里逐条问你是否允许。";
 "Run hermes once in a terminal." = "在终端里运行一次 hermes。";
@@ -246,6 +243,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · 以 GPL-3.0 开源发布";
 "%lld h" = "%lld 小时";
 "%lld h %lld min" = "%lld 小时 %lld 分";
+"%lld d" = "%lld 天";
 "%@ uninstalled." = "%@ 已卸载。";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "%@ 已安装。从现在起新开的会话会上报给 YaaKanban；正在运行的会话需要重启。";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%1$@ 已安装。还需要你在 %2$@ 里授权，步骤见上面。";
@@ -362,6 +360,8 @@
 "Needs your input" = "需要你的输入";
 "No progress" = "没有进展";
 "Agent asked a question" = "Agent 提了一个问题";
+"Plan ready for review" = "计划已就绪，等待审阅";
+"Review plan: %@" = "审阅计划：%@";
 
 /* Names */
 "YaaKanban" = "YaaKanban";
@@ -569,3 +569,5 @@
 "No sessions yet" = "暂无会话";
 "1 session · %lld active" = "1 个会话 · %lld 个活跃";
 "%lld sessions · %lld active" = "%lld 个会话 · %lld 个活跃";
+"Run `dsh web` to reopen this session in your browser." = "运行 `dsh web` 以在浏览器中重新打开此会话。";
+"Copy `dsh web`" = "复制 `dsh web`";

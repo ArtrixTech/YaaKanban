@@ -390,12 +390,14 @@ struct Segmented<Item: Hashable>: View {
     @Binding var selection: Item
 
     var body: some View {
+        let pad = items.count > 4 ? Space.m : Space.l
         HStack(spacing: Space.xxs) {
             ForEach(items, id: \.item) { i in
                 let on = i.item == selection
                 Button { selection = i.item } label: {
                     Text(i.title).font(.ui(.callout, on ? .semibold : .medium)).foregroundStyle(on ? .primary : .secondary)
-                        .padding(.horizontal, Space.l).frame(height: 22)
+                        .lineLimit(1)
+                        .padding(.horizontal, pad).frame(height: 22)
                         .background { if on { Capsule().fill(Fill.raised).shadow(color: .black.opacity(0.1), radius: 1.5, y: 0.5) } }
                         .contentShape(Capsule())
                 }

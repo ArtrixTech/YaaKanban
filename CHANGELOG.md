@@ -7,6 +7,18 @@ the update.
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-08
+
+### Added
+
+- Settings › Alerts › Keep reviewed sessions now offers 2 days and 3 days options in addition to 4, 8, 12, and 24 hours (default stays 24 hours).
+
+### Fixed
+
+- Antigravity: fixed clicking offscreen or "Show more"-collapsed Antigravity conversation cards failing to jump when the conversation picker opened via the toolbar Search button without moving `kAXFocusedUIElement` inside the dialog; serialized rapid clicks, matched active Hub `/c/<id>` URLs directly, and added short-circuiting Hub dialog discovery.
+- DeepSeek dsh: switched to a one-click zero-dependency native Cordis plugin (`~/.dsh/yaakanban/plugin.mjs` via `~/.dsh/cordis.patch.yml`) that hot-reloads in `dsh web` with no manual terminal command or `pnpm` step (migrating legacy `yaakanban-dsh` bundle installs automatically); added the official DeepSeek whale logo; synced real session titles, prompts, live/final reply previews, token counts, and context-window usage from hooks and `session_projcache`; surfaced `ask_user_question`, `exit_plan_mode`, and tool approvals as needs input instead of stuck; fixed subagent parent folding (both in the native plugin—including nested/cold-resumed grandchildren and unparented subagents—and retroactively via `session_projcache` `subagentCatalog` / own `subagent` descriptors so legacy `dsh-hooks-claude-code` or pre-existing subagent rows fold cleanly under their parent with real labels while keeping ordinary user forks top-level); and clicking a card now pinpoints and focuses whichever browser tab/window is connected to `dsh web` (including Dia, Arc, Chrome, Safari, and others) instead of Terminal, opening the authenticated URL only when no tab is open.
+- Cursor: cards now show the conversation's real Cursor sidebar title (and context-window usage) from `state.vscdb`, silently retire stale predecessor cards left behind when `move_agent_to_root` moves a chat into a workspace root, ignore duplicate `~/.claude/settings.json` hook invocations fired by Cursor 3.25+, surface `AskQuestion` prompts as needs input and register `postToolUseFailure` (update the Cursor integration in Settings to add it), record per-turn token usage from `stop` hooks, and show reply previews from Cursor `.jsonl` transcripts.
+
 ## [0.2.9] - 2026-11-29
 
 ### Added

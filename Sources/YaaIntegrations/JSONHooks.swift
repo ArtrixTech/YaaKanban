@@ -162,7 +162,9 @@ public struct CursorIntegration: Integration {
     public let agent = AgentKind.cursor
     public init() {}
 
-    static let events = ["beforeSubmitPrompt", "preToolUse", "postToolUse", "stop"]
+    /// `sessionEnd` is intentionally omitted: Cursor IDE chats share one extension-host PID, so
+    /// ending a session clears unread/review state, evicts sibling cards, and triggers CLI resume.
+    static let events = ["beforeSubmitPrompt", "preToolUse", "postToolUse", "postToolUseFailure", "stop"]
 
     func file(_ home: URL) -> URL { home.appendingPathComponent(".cursor/hooks.json") }
     public func isDetected(home: URL) -> Bool { FileManager.default.fileExists(atPath: home.appendingPathComponent(".cursor").path) }

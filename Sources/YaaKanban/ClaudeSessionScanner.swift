@@ -38,14 +38,14 @@ final class ClaudeSessionScanner {
     func changedTranscript(_ s: SessionState) -> URL? {
         guard let url = transcriptURL(s),
               let mtime = url.currentModificationDate,
-              transcripts[s.sessionId]?.mtime != mtime else { return nil }
-        transcripts[s.sessionId] = (url, mtime)
+              transcripts[s.id]?.mtime != mtime else { return nil }
+        transcripts[s.id] = (url, mtime)
         return url
     }
 
     /// The next `changedTranscript` call returns the transcript again even if it is unchanged.
     func forgetTranscript(_ s: SessionState) {
-        transcripts[s.sessionId]?.mtime = .distantPast
+        transcripts[s.id]?.mtime = .distantPast
     }
 
     /// Codex thread names (`~/.codex/session_index.jsonl`), reloaded when the file changes.
@@ -66,8 +66,9 @@ final class ClaudeSessionScanner {
     }
 
     private func transcriptURL(_ s: SessionState) -> URL? {
-        if let p = s.transcriptPath { return URL(fileURLWithPath: p) }
-        if let known = transcripts[s.sessionId]?.url { return known }
+        if let p = s.transcriptPath, !p.isEmpty { return URL(fileURLWithPath: p) }
+        if let known = transcripts[s.id]?.url { return known }
+        guard s.agent == .claudeCode else { return nil }
         // Project directory names encode the cwd lossily, so search for the session id instead.
         let file = "\(s.sessionId).jsonl"
         let dirs = (try? FileManager.default.contentsOfDirectory(atPath: projects.path)) ?? []
@@ -135,7 +136,7 @@ final class UsageTracker: @unchecked Sendable {
 
     private func url(_ t: Target) -> URL? {
         let fm = FileManager.default
-        if let p = t.transcriptPath, fm.fileExists(atPath: p) { return URL(fileURLWithPath: p) }
+        if let p = t.transcriptPath, !p.isEmpty, fm.fileExists(atPath: p) { return URL(fileURLWithPath: p) }
         let home = Paths.home()
         switch t.agent {
         case .claudeCode:

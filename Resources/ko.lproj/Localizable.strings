@@ -73,10 +73,7 @@
 /* Cline.swift */
 "Cline's hooks in VS Code follow its “Enable Hooks” switch (on by default). Cline has no permission-request hook, so approvals still happen in Cline. A task that errors in VS Code fires no hook, so its card ends only when stuck detection kicks in." = "VS Code의 Cline 훅은 “Enable Hooks” 스위치(기본값: 켬)를 따릅니다. Cline에는 권한 요청 훅이 없으므로 승인은 여전히 Cline에서 진행됩니다. VS Code에서 오류가 발생한 작업은 훅을 실행하지 않으므로, 해당 카드는 멈춤 감지가 작동해야 종료됩니다.";
 /* DeepSeek.swift */
-"dsh hooks are an experimental interface: no approvals, no session-end event, and no transcript." = "dsh 훅은 실험적인 인터페이스입니다. 승인, 세션 종료 이벤트, 트랜스크립트가 없습니다.";
-"In a terminal, run: dsh plugin --profile web add file:%@" = "터미널에서 실행: dsh plugin --profile web add file:%@";
-"For another profile, replace web with its name (headless, acp…); add it once for each profile you use." = "다른 프로필을 사용하려면 web을 해당 이름(headless, acp…)으로 바꾸세요. 사용하는 프로필마다 한 번씩 추가해야 합니다.";
-"Restart dsh, then come back here." = "dsh를 재시작한 다음, 여기로 돌아오세요.";
+"Running dsh web sessions pick up the plugin automatically. Approvals are notify-only." = "실행 중인 dsh web 세션에 플러그인이 자동으로 적용됩니다. 승인은 알림 전용입니다.";
 /* Hermes.swift */
 "Before Hermes first runs a new hook, it asks you in the terminal to allow each one." = "Hermes는 새 훅을 처음 실행하기 전에 터미널에서 각 훅을 허용할지 묻습니다.";
 "Run hermes once in a terminal." = "터미널에서 hermes를 한 번 실행하세요.";
@@ -246,6 +243,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · GPL-3.0 오픈 소스";
 "%lld h" = "%lld시간";
 "%lld h %lld min" = "%lld시간 %lld분";
+"%lld d" = "%lld일";
 "%@ uninstalled." = "%@ 제거됨.";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "%@ 설치됨. 이제부터 시작하는 세션이 YaaKanban에 보고됩니다. 실행 중인 세션은 다시 시작하세요.";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%@ 설치됨. %@에서 승인해야 합니다. 위의 단계를 참고하세요.";
@@ -362,6 +360,8 @@
 "Needs your input" = "응답이 필요함";
 "No progress" = "진행 없음";
 "Agent asked a question" = "에이전트가 질문함";
+"Plan ready for review" = "계획 검토 대기 중";
+"Review plan: %@" = "계획 검토: %@";
 
 /* Names */
 "YaaKanban" = "YaaKanban";
@@ -569,3 +569,5 @@
 "No sessions yet" = "아직 세션 없음";
 "1 session · %lld active" = "세션 1개 · %lld개 활성";
 "%lld sessions · %lld active" = "세션 %lld개 · %lld개 활성";
+"Run `dsh web` to reopen this session in your browser." = "`dsh web`을 실행하여 브라우저에서 이 세션을 다시 여세요.";
+"Copy `dsh web`" = "`dsh web` 복사";

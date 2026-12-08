@@ -73,10 +73,7 @@
 /* Cline.swift */
 "Cline's hooks in VS Code follow its “Enable Hooks” switch (on by default). Cline has no permission-request hook, so approvals still happen in Cline. A task that errors in VS Code fires no hook, so its card ends only when stuck detection kicks in." = "VS CodeでのClineのフックは「Enable Hooks」スイッチに従います（デフォルトはオン）。Clineには許可リクエストのフックがないため、承認はCline内で行います。VS Codeでエラーになったタスクはフックを発火しないため、そのカードは停滞検出が働いたときに終了します。";
 /* DeepSeek.swift */
-"dsh hooks are an experimental interface: no approvals, no session-end event, and no transcript." = "dshのフックは実験的なインターフェイスです。承認、セッション終了イベント、トランスクリプトはありません。";
-"In a terminal, run: dsh plugin --profile web add file:%@" = "ターミナルで次を実行してください：dsh plugin --profile web add file:%@";
-"For another profile, replace web with its name (headless, acp…); add it once for each profile you use." = "別のプロファイルを使う場合は、webをその名前（headless、acp…）に置き換えてください。使用するプロファイルごとに1回ずつ追加します。";
-"Restart dsh, then come back here." = "dshを再起動し、ここに戻ってください。";
+"Running dsh web sessions pick up the plugin automatically. Approvals are notify-only." = "実行中の dsh web セッションには自動的に適用されます。承認は通知のみです。";
 /* Hermes.swift */
 "Before Hermes first runs a new hook, it asks you in the terminal to allow each one." = "Hermesは新しいフックを初めて実行する前に、ターミナルでフックごとに許可を求めます。";
 "Run hermes once in a terminal." = "ターミナルでhermesを1回実行してください。";
@@ -246,6 +243,7 @@
 "© 2026 Artrix · Open source under GPL-3.0" = "© 2026 Artrix · GPL-3.0のオープンソース";
 "%lld h" = "%lld時間";
 "%lld h %lld min" = "%lld時間%lld分";
+"%lld d" = "%lld日";
 "%@ uninstalled." = "%@をアンインストールしました。";
 "%@ installed. Sessions you start from now on report to YaaKanban; restart ones already running." = "%@をインストールしました。これから始めるセッションが YaaKanban に報告されます。実行中のセッションは再起動してください。";
 "%@ installed. You still need to approve it in %@; the steps are above." = "%1$@をインストールしました。%2$@での承認も必要です。手順は上記のとおりです。";
@@ -362,6 +360,8 @@
 "Needs your input" = "入力が必要です";
 "No progress" = "進展なし";
 "Agent asked a question" = "エージェントが質問しています";
+"Plan ready for review" = "プランのレビュー待ち";
+"Review plan: %@" = "プランをレビュー：%@";
 
 /* Names */
 "YaaKanban" = "YaaKanban";
@@ -569,3 +569,5 @@
 "No sessions yet" = "セッションはまだありません";
 "1 session · %lld active" = "1 セッション · %lld 件アクティブ";
 "%lld sessions · %lld active" = "%lld セッション · %lld 件アクティブ";
+"Run `dsh web` to reopen this session in your browser." = "`dsh web` を実行して、ブラウザでこのセッションを再度開いてください。";
+"Copy `dsh web`" = "`dsh web` をコピー";
