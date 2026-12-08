@@ -1,8 +1,17 @@
 # Devlog
 
-## fix(deepseek): fold dsh subagents via session_projcache and harden native plugin
+## chore(release): bump to 0.2.10
 
 `PENDING` | 2026-12-08
+
+- **Changes**: Cut `## [0.2.10] - 2026-12-08` in `CHANGELOG.md`, bumped `Resources/Info.plist` to `0.2.10` (build `14`), and backfilled commit hash `f88272b` on the previous devlog entry.
+- **Reason**: Release v0.2.10 shipping DeepSeek dsh native Cordis plugin, browser-connected web jump, and projcache/plugin subagent folding, Cursor real titles/migration/hook fixes, Antigravity offscreen Hub AX picker jump, and 2d/3d reviewed-session retention options.
+- **User feedback**: "发版。"
+- **Result**: Ready to merge `develop` → `main` and publish GitHub Release `v0.2.10` signed by team `5KZD8GBF7G`.
+
+## fix(deepseek): fold dsh subagents via session_projcache and harden native plugin
+
+`f88272b` | 2026-12-08
 
 - **Changes**:
   - Extended `DeepSeekIndex` (`Sources/YaaCore/DeepSeekIndex.swift`) to parse `rows.subagentCatalog` (walking dsh's multi-chunk `ChunkedList` `head -> previous`) and each session's own `rows.subagent.val.identity` / `subagentTiming.descriptorSeen` while respecting `record.identity.inheritedEventCount` (`seq >= inheritedEventCount`, matching `dsh`'s `session.isOwnSeq` rule so ordinary user forks of subagents stay top-level). Added canonicalized symlink-safe caching (`ioLock` serialized scans + memory-only `cachedParentLink` for `@MainActor` hot paths), multi-hop `parentLink(for:)` with cycle refusal, `markKnownSubagent(_:)`, `DeepSeekIndex.unresolvedParentKey`, and `preferredTitle` (preferring subagent descriptor/catalog labels over truncated prompts).
