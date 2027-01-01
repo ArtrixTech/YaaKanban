@@ -1,8 +1,16 @@
 # Devlog
 
+## fix(l10n): support Python 3.9 and 3.11 in the translation check
+
+`PENDING` | 2027-01-01
+
+- **Changes**: Use `os.path.relpath` for the source location in missing-key diagnostics.
+- **Reason**: `Path.relative_to(walk_up=True)` raised a TypeError on Apple Python 3.9 and Python 3.11, stopping `make l10n` before it checked any translation.
+- **Result**: `make l10n` checked 525 keys in each of nine locales on Python 3.9.6, 3.11.18 and 3.15.3. A temporary table with a missing key, an extra key and a placeholder mismatch failed with all three diagnostics on each version.
+
 ## chore(release): bump to 0.2.10
 
-`PENDING` | 2026-12-08
+`c98f895` | 2026-12-08
 
 - **Changes**: Cut `## [0.2.10] - 2026-12-08` in `CHANGELOG.md`, bumped `Resources/Info.plist` to `0.2.10` (build `14`), and backfilled commit hash `f88272b` on the previous devlog entry.
 - **Reason**: Release v0.2.10 shipping DeepSeek dsh native Cordis plugin, browser-connected web jump, and projcache/plugin subagent folding, Cursor real titles/migration/hook fixes, Antigravity offscreen Hub AX picker jump, and 2d/3d reviewed-session retention options.
