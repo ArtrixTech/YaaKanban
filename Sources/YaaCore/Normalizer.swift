@@ -57,7 +57,7 @@ public enum Normalizer {
         }
         let tool = p["tool_name"]?.string ?? "tool"
         let input = p["tool_input"] ?? .null
-        let toolId = p["tool_use_id"]?.string ?? syntheticToolId(tool, input)
+        let (toolId, resultId) = toolIds(p["tool_use_id"]?.string, tool, input)
 
         switch p["hook_event_name"]?.string ?? env.event {
         case "SessionStart": return [ev(.sessionStart)]
@@ -73,7 +73,7 @@ public enum Normalizer {
             let failed = p["hook_event_name"]?.string == "PostToolUseFailure"
                 || resp?["is_error"]?.bool == true || p["error"] != nil
             let text = resp.map(\.text) ?? p["error"]?.string
-            var out = [ev(.toolEnd(id: toolId, name: tool, output: text, isError: failed))]
+            var out = [ev(.toolEnd(id: resultId, name: tool, output: text, isError: failed, input: input))]
             // Only the main agent's: a sub-agent's own background children report to it, not to us.
             // A resumed agent (SendMessage) notifies again under the same id.
             if env.agent == .claudeCode, subagent == nil, let id = backgroundLaunch(tool, resp) {
@@ -286,7 +286,7 @@ public enum Normalizer {
         }
         let tool = p["tool_name"]?.string ?? "tool"
         let input = p["tool_input"] ?? .null
-        let toolId = p["tool_use_id"]?.string ?? syntheticToolId(tool, input)
+        let (toolId, resultId) = toolIds(p["tool_use_id"]?.string, tool, input)
 
         switch p["hook_event_name"]?.string ?? env.event {
         case "sessionStart": return [ev(.sessionStart)]
@@ -297,10 +297,10 @@ public enum Normalizer {
             return out
         case "postToolUse":
             let out = (p["tool_output"] ?? p["tool_response"]).map(\.text)
-            return [ev(.toolEnd(id: toolId, name: tool, output: out, isError: false))]
+            return [ev(.toolEnd(id: resultId, name: tool, output: out, isError: false, input: input))]
         case "postToolUseFailure":
             let err = p["error_message"]?.string ?? p["error"]?["message"]?.string ?? p["error"]?.text
-            return [ev(.toolEnd(id: toolId, name: tool, output: err, isError: true))]
+            return [ev(.toolEnd(id: resultId, name: tool, output: err, isError: true, input: input))]
         case "stop":
             var out: [AgentEvent] = []
             let rawInput = nonNegativeInt(p["input_tokens"])
@@ -335,7 +335,7 @@ public enum Normalizer {
         }
         let tool = p["tool_name"]?.string ?? "tool"
         let input = p["tool_input"] ?? .null
-        let toolId = x["tool_call_id"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? syntheticToolId(tool, input)
+        let (toolId, resultId) = toolIds(x["tool_call_id"]?.string, tool, input)
 
         switch p["hook_event_name"]?.string ?? env.event {
         case "pre_llm_call":
@@ -349,7 +349,7 @@ public enum Normalizer {
         case "post_tool_call":
             let status = x["status"]?.string ?? "ok"
             let output = status == "ok" ? x["result"].map(\.text) : (x["error_message"]?.string ?? x["result"].map(\.text))
-            return [ev(.toolEnd(id: toolId, name: tool, output: output, isError: status != "ok"))]
+            return [ev(.toolEnd(id: resultId, name: tool, output: output, isError: status != "ok", input: input))]
         case "post_llm_call": return [ev(.turnEnd(lastMessage: x["assistant_response"]?.string))]
         // Ends every turn, interrupted ones included (they skip post_llm_call); post_llm_call may
         // already have carried the reply.
@@ -379,7 +379,7 @@ public enum Normalizer {
         let use = p["preToolUse"] ?? p["postToolUse"]
         let tool = call?["name"]?.string ?? use?["toolName"]?.string ?? "tool"
         let input = call?["input"] ?? use?["parameters"] ?? .null
-        let toolId = call?["id"]?.string ?? syntheticToolId(tool, input)
+        let (toolId, resultId) = toolIds(call?["id"]?.string, tool, input)
 
         switch env.event {
         case "PreToolUse":
@@ -396,7 +396,7 @@ public enum Normalizer {
                 failed = use?["success"]?.bool != true
                 output = use?["result"]?.string
             }
-            return [ev(.toolEnd(id: toolId, name: tool, output: output, isError: failed))]
+            return [ev(.toolEnd(id: resultId, name: tool, output: output, isError: failed, input: input))]
         case _ where subagent != nil: return []
         case "TaskStart", "TaskResume": return [ev(.sessionStart)]
         case "UserPromptSubmit": return [ev(.promptSubmitted(p["userPromptSubmit"]?["prompt"]?.string ?? ""))]
@@ -427,9 +427,12 @@ public enum Normalizer {
         let tool: String
         let input: JSONValue
         switch action {
-        case "read_code": tool = "read"; input = .object(["file_path": info["file_path"] ?? .null])
-        case "write_code": tool = "edit"; input = .object(["file_path": info["file_path"] ?? .null])
-        case "run_command": tool = "bash"; input = .object(["command": info["command_line"] ?? .null])
+        case "read_code", "write_code":
+            tool = action == "read_code" ? "read" : "edit"
+            input = info["file_path"]?.string.map { .object(["file_path": .string($0)]) } ?? .null
+        case "run_command":
+            tool = "bash"
+            input = info["command_line"]?.string.map { .object(["command": .string($0)]) } ?? .null
         case "mcp_tool_use":
             tool = "mcp__\(info["mcp_server_name"]?.string ?? "mcp")__\(info["mcp_tool_name"]?.string ?? "tool")"
             input = info["mcp_tool_arguments"] ?? .null
@@ -437,9 +440,9 @@ public enum Normalizer {
         case "cascade_response": return [ev(.turnEnd(lastMessage: info["response"]?.string))]
         default: return []
         }
-        let id = syntheticToolId(tool, input)
+        let (id, resultId) = toolIds(nil, tool, input)
         if event.hasPrefix("pre_") { return [ev(.toolStart(id: id, name: tool, input: input))] }
-        return [ev(.toolEnd(id: id, name: tool, output: info["mcp_result"].map(\.text), isError: false))]
+        return [ev(.toolEnd(id: resultId, name: tool, output: info["mcp_result"].map(\.text), isError: false, input: input))]
     }
 
     // MARK: Antigravity
@@ -465,8 +468,7 @@ public enum Normalizer {
         let call = p["toolCall"] ?? .null
         let tool = call["name"]?.string ?? "tool"
         let args = call["args"] ?? .null
-        let toolId = call["id"]?.string.flatMap { $0.isEmpty ? nil : $0 }
-            ?? syntheticToolId(tool, args)
+        let (toolId, resultId) = toolIds(call["id"]?.string, tool, args)
 
         switch p["hookEventName"]?.string ?? env.event {
         case "SessionStart":
@@ -484,7 +486,7 @@ public enum Normalizer {
             return out
         case "PostToolUse":
             let err = p["error"]?.string.flatMap { $0.isEmpty ? nil : $0 }
-            return [ev(.toolEnd(id: toolId, name: tool, output: err, isError: err != nil))]
+            return [ev(.toolEnd(id: resultId, name: tool, output: err, isError: err != nil, input: args))]
         case "Stop":
             let reason = p["terminationReason"]?.string?.lowercased() ?? ""
             let canceled = ["user_canceled", "user_cancelled", "canceled", "cancelled"].contains(reason)
@@ -516,7 +518,7 @@ public enum Normalizer {
         }
         let tool = p["tool"]?.string ?? "tool"
         let input = p["input"] ?? .null
-        let toolId = p["id"]?.string ?? syntheticToolId(tool, input)
+        let (toolId, resultId) = toolIds(p["id"]?.string, tool, input)
 
         switch env.event {
         case "session_start": return [ev(.sessionStart)]
@@ -526,7 +528,7 @@ public enum Normalizer {
             if askTools.contains(tool.lowercased()) { out.append(ev(.needsInput(askText(input, tool: tool)))) }
             return out
         case "tool_end":
-            return [ev(.toolEnd(id: toolId, name: tool, output: p["output"]?.text, isError: p["is_error"]?.bool == true))]
+            return [ev(.toolEnd(id: resultId, name: tool, output: p["output"]?.text, isError: p["is_error"]?.bool == true, input: input))]
         case "permission":
             let summary = p["title"]?.string ?? ToolSummary.summarize(tool: tool, input: input)
             return [ev(.permission(PermissionRequest(id: toolId, tool: tool, summary: summary,
@@ -641,8 +643,7 @@ public enum Normalizer {
         }
         let tool = (p["tool"] ?? p["tool_name"] ?? p["toolName"])?.string ?? "tool"
         let input = p["input"] ?? p["tool_input"] ?? p["toolInput"] ?? .null
-        let toolId = (p["id"] ?? p["tool_use_id"] ?? p["toolUseId"] ?? p["tool_call_id"])?.string
-            ?? syntheticToolId(tool, input)
+        let (toolId, resultId) = toolIds((p["id"] ?? p["tool_use_id"] ?? p["toolUseId"] ?? p["tool_call_id"])?.string, tool, input)
         let event = env.event.lowercased().replacingOccurrences(of: "-", with: "_")
 
         switch event {
@@ -656,7 +657,7 @@ public enum Normalizer {
         case "tool_end":
             let outVal = p["output"] ?? p["tool_response"] ?? p["tool_output"] ?? p["error"]
             let failed = (p["is_error"] ?? p["isError"])?.bool == true || p["error"] != nil
-            return [ev(.toolEnd(id: toolId, name: tool, output: outVal?.text, isError: failed))]
+            return [ev(.toolEnd(id: resultId, name: tool, output: outVal?.text, isError: failed, input: input))]
         case "permission", "permission_request":
             if askTools.contains(tool.lowercased()) { return [ev(.needsInput(askText(input, tool: tool)))] }
             let summary = (p["title"] ?? p["summary"] ?? p["message"])?.string
@@ -691,6 +692,11 @@ public enum Normalizer {
     }
 
     // MARK: helpers
+
+    private static func toolIds(_ id: String?, _ tool: String, _ input: JSONValue) -> (start: String, end: String?) {
+        if let id, !id.isEmpty { return (id, id) }
+        return (syntheticToolId(tool, input), nil)
+    }
 
     /// Stable across processes (pre and post hooks run in different `yaak` processes).
     static func syntheticToolId(_ tool: String, _ input: JSONValue) -> String { syntheticToolId(tool, input.text) }

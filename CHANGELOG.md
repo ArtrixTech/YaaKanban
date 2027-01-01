@@ -7,6 +7,10 @@ the update.
 
 ## [Unreleased]
 
+### Fixed
+
+- A repeated result with a call ID now leaves parallel calls to the same tool and their pending approvals intact.
+
 ## [0.2.10] - 2026-12-08
 
 ### Added

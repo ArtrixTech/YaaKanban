@@ -283,7 +283,8 @@ public struct AgentEvent: Equatable, Sendable {
         /// marking it interrupted.
         case invocationStart(prompt: String?)
         case toolStart(id: String, name: String, input: JSONValue)
-        case toolEnd(id: String, name: String, output: String?, isError: Bool)
+        /// Only a hook with no call id can pair by tool and input.
+        case toolEnd(id: String?, name: String, output: String?, isError: Bool, input: JSONValue = .null)
         case needsInput(String)
         /// A generic "waiting for you" notice; never replaces a specific question already shown.
         case attentionNotice(String)
