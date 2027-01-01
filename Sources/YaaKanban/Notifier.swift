@@ -13,7 +13,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     private static let newAgentNotificationId = "new-agents-detected"
 
-    private var center: UNUserNotificationCenter? {
+    private nonisolated var center: UNUserNotificationCenter? {
         // UNUserNotificationCenter crashes outside an app bundle (e.g. `swift run`).
         Bundle.main.bundleIdentifier == nil ? nil : UNUserNotificationCenter.current()
     }
@@ -87,7 +87,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.getDeliveredNotifications { list in
             let ids = list.filter { $0.request.content.userInfo["key"] as? String == key && $0.request.content.categoryIdentifier == "permission" }
                 .map(\.request.identifier)
-            center.removeDeliveredNotifications(withIdentifiers: ids)
+            self.center?.removeDeliveredNotifications(withIdentifiers: ids)
         }
     }
 

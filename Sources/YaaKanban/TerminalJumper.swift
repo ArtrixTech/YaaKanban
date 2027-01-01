@@ -6,7 +6,7 @@ import YaaCore
 /// Brings the user back to where a session runs. One adapter per terminal; fallback copies context.
 @MainActor
 struct TerminalJumper {
-    static let waveBundleId = "dev.commandline.waveterm"
+    nonisolated static let waveBundleId = "dev.commandline.waveterm"
     static let tabbyBundleId = "org.tabby"
     static let codexBundleId = "com.openai.codex"
     static let antigravityBundleId = "com.google.antigravity"
