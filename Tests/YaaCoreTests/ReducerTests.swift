@@ -551,6 +551,47 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         #expect(fold([receipt], into: asked).status == .running)
     }
 
+    @Test func permissionWithoutStartRecognizesAnIdFirstSeenOnTheResult() {
+        let input: JSONValue = .object(["command": .string("ls")])
+        let command: [String: JSONValue] = ["tool_name": .string("Bash"), "tool_input": input]
+        let result = command.merging(["tool_use_id": .string("u1")]) { $1 }
+        let completed = claude("PostToolUse", result, at: 3)
+        let ask = claude("PermissionRequest", command, at: 2)
+        let waiting = fold([ask])
+        let resumed = fold([completed], into: waiting)
+        #expect(resumed.pendingPermission == nil && resumed.status == .running)
+
+        let stale = claude("PostToolUse", result, at: 1)
+        #expect(fold([stale], into: waiting) == waiting)
+        let other = fold([claude("PermissionRequest", command.merging(["tool_use_id": .string("u2")]) { $1 }, at: 2)])
+        #expect(fold([completed], into: other) == other)
+        let missing = claude("PostToolUse", ["tool_name": .string("Bash"), "tool_use_id": .string("u1")], at: 3)
+        #expect(fold([missing], into: waiting) == waiting)
+        let different = result.merging(["tool_input": .object(["command": .string("pwd")])]) { $1 }
+        #expect(fold([claude("PostToolUse", different, at: 3)], into: waiting) == waiting)
+
+        let later = fold([claude("PreToolUse", result), stale, ask])
+        #expect(later.pendingPermission != nil)
+        #expect(fold([completed], into: later) == later)
+    }
+
+    @Test func rewrittenPermissionMatchesTheResultAfterParallelStarts() {
+        let rewritten: JSONValue = .object(["command": .string("rtk git log")])
+        let waiting = fold([
+            claude("PreToolUse", ["tool_name": .string("Bash"), "tool_use_id": .string("a"),
+                                   "tool_input": .object(["command": .string("ls")])], at: 1),
+            claude("PreToolUse", ["tool_name": .string("Bash"), "tool_use_id": .string("b"),
+                                   "tool_input": .object(["command": .string("git log")])], at: 2),
+            claude("PermissionRequest", ["tool_name": .string("Bash"), "tool_input": rewritten], at: 3),
+            claude("PostToolUse", ["tool_name": .string("Bash"), "tool_use_id": .string("a"),
+                                    "tool_input": .object(["command": .string("ls")])], at: 4),
+        ])
+        #expect(waiting.status == .needsInput && waiting.pendingPermission != nil)
+        let done = fold([claude("PostToolUse", ["tool_name": .string("Bash"), "tool_use_id": .string("b"),
+                                                 "tool_input": rewritten], at: 5)], into: waiting)
+        #expect(done.status == .running && done.pendingPermission == nil)
+    }
+
     /// A PreToolUse hook (such as rtk) can rewrite `tool_input` before PermissionRequest runs;
     /// PermissionRequest has no `tool_use_id`, so it adopts the sole running call of that tool/subagent.
     @Test func rewrittenToolInputStillAdoptsRunningToolId() {
@@ -1884,6 +1925,8 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         ])
         #expect(s.id == "windsurf:traj1" && s.title == "build it" && s.cwd == "/tmp/proj")
         #expect(s.latestTool?.name == "bash" && s.latestTool?.isRunning == true)
+        let missingCommand = fold([ws("post_run_command", ["cwd": .string("/tmp/proj")], at: 2)], into: s)
+        #expect(missingCommand.runningTools.isEmpty)
         let done = fold([
             ws("post_run_command", ["command_line": .string("make"), "cwd": .string("/tmp/proj")], at: 2),
             ws("pre_mcp_tool_use", ["mcp_server_name": .string("gh"), "mcp_tool_name": .string("search"),

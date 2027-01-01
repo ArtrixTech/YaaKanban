@@ -427,9 +427,12 @@ public enum Normalizer {
         let tool: String
         let input: JSONValue
         switch action {
-        case "read_code": tool = "read"; input = .object(["file_path": info["file_path"] ?? .null])
-        case "write_code": tool = "edit"; input = .object(["file_path": info["file_path"] ?? .null])
-        case "run_command": tool = "bash"; input = .object(["command": info["command_line"] ?? .null])
+        case "read_code", "write_code":
+            tool = action == "read_code" ? "read" : "edit"
+            input = info["file_path"]?.string.map { .object(["file_path": .string($0)]) } ?? .null
+        case "run_command":
+            tool = "bash"
+            input = info["command_line"]?.string.map { .object(["command": .string($0)]) } ?? .null
         case "mcp_tool_use":
             tool = "mcp__\(info["mcp_server_name"]?.string ?? "mcp")__\(info["mcp_tool_name"]?.string ?? "tool")"
             input = info["mcp_tool_arguments"] ?? .null

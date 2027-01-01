@@ -1,8 +1,16 @@
 # Devlog
 
-## fix(core): match tool results to their originating calls
+## fix(core): reconcile permission results across partial hooks
 
 `PENDING` | 2027-01-01
+
+- **Changes**: Match an unresolved input-based permission to the same tool and input when a result supplies a call ID. Keep missing Windsurf paths and commands absent.
+- **Reason**: Claude can miss a start or rewrite arguments after it. Windsurf may omit the command on completion.
+- **Result**: Reproduced both permission cases and a Windsurf command left running. `make test` passes 39 + 299 tests.
+
+## fix(core): match tool results to their originating calls
+
+`e246109` | 2027-01-01
 
 - **Changes**: Match a supplied call ID exactly. Results without an ID require a single running call in the same subagent with the same tool and, when present, input.
 - **Reason**: A repeated result for A could finish a parallel call B, clear its permission and replace its output.

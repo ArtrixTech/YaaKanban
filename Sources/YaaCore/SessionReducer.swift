@@ -190,7 +190,7 @@ public enum SessionReducer {
         case .toolEnd(let id, let name, let output, let isError, let input):
             var idx: Int?
             if let id {
-                idx = s.tools.lastIndex { $0.id == id && $0.isRunning }
+                idx = s.tools.lastIndex { $0.id == id }
             } else {
                 let text = input == .null ? nil : input.text
                 for (i, call) in s.tools.enumerated() where call.isRunning && call.name == name
@@ -200,16 +200,19 @@ public enum SessionReducer {
                 }
             }
             if let idx {
-                guard s.tools[idx].startedAt <= e.at else { return existing ?? s }
+                guard s.tools[idx].isRunning, s.tools[idx].startedAt <= e.at else { return existing ?? s }
                 s.tools[idx].endedAt = e.at
                 s.tools[idx].output = output.map { $0.count > outputLimit ? String($0.prefix(outputLimit)) + "…" : $0 }
                 s.tools[idx].isError = isError
-                if s.pendingPermission?.id == s.tools[idx].id { s.pendingPermission = nil }
-            } else {
-                // A permission can arrive without its start hook.
-                guard let p = s.pendingPermission, p.id == (id ?? Normalizer.syntheticToolId(name, input)),
-                      e.at >= (s.inputRequestedAt ?? .distantPast) else { return existing ?? s }
+            }
+            // Claude can first supply the call id on the result, or rewrite input after the start.
+            let completedId = idx.map { s.tools[$0].id } ?? id
+            if let p = s.pendingPermission, e.at >= (s.inputRequestedAt ?? .distantPast),
+               p.id == completedId || (p.tool == name && input != .null && p.id == Normalizer.syntheticToolId(name, input)
+                                       && !s.tools.contains { $0.isRunning && $0.id == p.id }) {
                 s.pendingPermission = nil
+            } else if idx == nil {
+                return existing ?? s
             }
             resume(&s)
 
