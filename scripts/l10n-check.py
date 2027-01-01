@@ -4,7 +4,7 @@
 Usage: l10n-check.py <stringsdata-dir> <Localizable.strings>...
 Fails on missing keys, unused translations, and placeholder mismatches.
 """
-import json, pathlib, plistlib, re, subprocess, sys
+import json, os, pathlib, plistlib, re, subprocess, sys
 
 data_dir = pathlib.Path(sys.argv[1])
 used = {}
@@ -13,7 +13,7 @@ for f in sorted(data_dir.glob("*.stringsdata")):
     for e in doc["tables"].get("Localizable", []):
         # Keys without letters ("·", "%lld") read the same in every language.
         if re.search(r"[^\W\d_]", re.sub(r"%(\d+\$)?(lld|ld|lf|@|d|f)", "", e["key"])):
-            used.setdefault(e["key"], f"{pathlib.Path(doc['source']).relative_to(pathlib.Path.cwd(), walk_up=True)}:{e['location']['startingLine']}")
+            used.setdefault(e["key"], f"{os.path.relpath(doc['source'])}:{e['location']['startingLine']}")
 
 def specs(s):
     # Positional specifiers (%1$@) and plain ones (%@) both reduce to their type, in order.
