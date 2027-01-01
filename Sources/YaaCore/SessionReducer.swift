@@ -187,19 +187,28 @@ public enum SessionReducer {
             s.turns[s.turns.count - 1].toolCount += 1
             resume(&s)
 
-        case .toolEnd(let id, let name, let output, let isError):
-            let idx = s.tools.lastIndex { $0.id == id && $0.isRunning }
-                ?? s.tools.lastIndex { $0.name == name && $0.isRunning }
-            let clipped = output.map { $0.count > outputLimit ? String($0.prefix(outputLimit)) + "…" : $0 }
-            if let idx {
-                s.tools[idx].endedAt = e.at
-                s.tools[idx].output = clipped
-                s.tools[idx].isError = isError
+        case .toolEnd(let id, let name, let output, let isError, let input):
+            var idx: Int?
+            if let id {
+                idx = s.tools.lastIndex { $0.id == id && $0.isRunning }
+            } else {
+                let text = input == .null ? nil : input.text
+                for (i, call) in s.tools.enumerated() where call.isRunning && call.name == name
+                    && call.subagentId == e.subagentId && (text == nil || text == call.input) {
+                    guard idx == nil else { return existing ?? s }
+                    idx = i
+                }
             }
-            // Match the pending request by id; fall back to the tool name only when no other
-            // running call of that tool could be the one waiting (parallel Bash calls).
-            if let p = s.pendingPermission,
-               p.id == id || (p.tool == name && !s.tools.contains { $0.isRunning && ($0.id == p.id || $0.name == name) }) {
+            if let idx {
+                guard s.tools[idx].startedAt <= e.at else { return existing ?? s }
+                s.tools[idx].endedAt = e.at
+                s.tools[idx].output = output.map { $0.count > outputLimit ? String($0.prefix(outputLimit)) + "…" : $0 }
+                s.tools[idx].isError = isError
+                if s.pendingPermission?.id == s.tools[idx].id { s.pendingPermission = nil }
+            } else {
+                // A permission can arrive without its start hook.
+                guard let p = s.pendingPermission, p.id == (id ?? Normalizer.syntheticToolId(name, input)),
+                      e.at >= (s.inputRequestedAt ?? .distantPast) else { return existing ?? s }
                 s.pendingPermission = nil
             }
             resume(&s)

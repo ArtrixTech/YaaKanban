@@ -1,8 +1,16 @@
 # Devlog
 
+## fix(core): match tool results to their originating calls
+
+`PENDING` | 2027-01-01
+
+- **Changes**: Match a supplied call ID exactly. Results without an ID require a single running call in the same subagent with the same tool and, when present, input.
+- **Reason**: A repeated result for A could finish a parallel call B, clear its permission and replace its output.
+- **Result**: Reproduced the mix-up across a SQLite reopen. `make test` passes 39 + 297 tests, including duplicate, stale, ambiguous and ID-less results.
+
 ## chore(release): bump to 0.2.10
 
-`PENDING` | 2026-12-08
+`c98f895` | 2026-12-08
 
 - **Changes**: Cut `## [0.2.10] - 2026-12-08` in `CHANGELOG.md`, bumped `Resources/Info.plist` to `0.2.10` (build `14`), and backfilled commit hash `f88272b` on the previous devlog entry.
 - **Reason**: Release v0.2.10 shipping DeepSeek dsh native Cordis plugin, browser-connected web jump, and projcache/plugin subagent folding, Cursor real titles/migration/hook fixes, Antigravity offscreen Hub AX picker jump, and 2d/3d reviewed-session retention options.
