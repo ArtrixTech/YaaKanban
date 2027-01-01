@@ -2064,7 +2064,9 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
             #expect(parsed?["decision"] as? String == expectDecision, "event=\(event)")
         }
         var spooled: [WireRequest] = []
-        Wire.drainSpool(paths: paths) { spooled.append($0) }
+        let store = try Store(path: paths.database)
+        let files = try store.replaySpool(paths: paths) { spooled.append($0) }
+        try store.save([], replay: files)
         #expect(spooled.count == cases.count)
         #expect(spooled.allSatisfy { $0.envelope.agent == .antigravity && $0.envelope.payload["conversationId"]?.string == "c-e2e" })
 
@@ -2090,7 +2092,7 @@ private func fold(_ envs: [HookEnvelope], into s: SessionState? = nil) -> Sessio
         nested.waitUntilExit()
         #expect(nested.terminationStatus == 0)
         var nestedSpooled: [WireRequest] = []
-        Wire.drainSpool(paths: paths) { nestedSpooled.append($0) }
+        _ = try store.replaySpool(paths: paths) { nestedSpooled.append($0) }
         #expect(nestedSpooled.count == 1)
         #expect(nestedSpooled.first?.envelope.callerSessionId == "antigravity:c-outer")
     }

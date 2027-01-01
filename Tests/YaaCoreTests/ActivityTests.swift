@@ -369,7 +369,7 @@ private final class Box: @unchecked Sendable { var agentTime: TimeInterval? }
         #expect(rows.filter { $0.kind == .away }.map(\.value) == [600])
         #expect(rows.filter { $0.kind == .lane }.count == 4)
         // Deleting a session keeps past days' numbers.
-        store.delete(id: "claude-code:a")
+        try store.delete(id: "claude-code:a")
         #expect(store.lanes() == ["claude-code:a": .review])
         store.record([], meta: ["heartbeat": 42])
         #expect(store.meta("heartbeat") == 42)

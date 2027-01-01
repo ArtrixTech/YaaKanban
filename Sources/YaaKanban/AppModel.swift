@@ -35,7 +35,10 @@ final class AppModel {
     let telemetry: TelemetryReporter
     let updater = Updater()
 
-    var serverError: String?
+    private var listenError: String?
+    private var historyError: String?
+    var isListening: Bool { server != nil }
+    var serverError: String? { listenError ?? historyError }
     /// Installed integrations whose hooks the agent will not run yet, with what the user has to do.
     private(set) var integrationIssues: [AgentKind: [String]] = [:]
     /// Agents found on this Mac without our hooks: their sessions show only what a scan can see.
@@ -286,16 +289,24 @@ final class AppModel {
         customAgents = CustomAgentStore.load(from: paths.customAgents)
         do {
             let store = try Store(path: paths.database)
-            store.purgeDetails()
-            for s in store.loadAll() {
+            let history = try store.loadAll()
+            self.store = store
+            let now = Date()
+            for var s in history {
                 // Codex background calls recorded before they were filtered out.
-                if Normalizer.isCodexBackground(s.agent, transcriptPath: s.transcriptPath) { store.delete(id: s.id); continue }
+                if Normalizer.isCodexBackground(s.agent, transcriptPath: s.transcriptPath) { try? store.delete(id: s.id); continue }
+                if Store.purgeDetails(&s, now: now) {
+                    do { try store.save(s) }
+                    catch {
+                        historyError = "Cannot trim history: \(error)"
+                        markUnsaved(s.id)
+                    }
+                }
                 sessions[s.id] = s
             }
-            self.store = store
             reportQueue = (try? Store(readingFrom: paths.database)).map(ReportQueue.init)
         } catch {
-            serverError = "History unavailable: \(error)"
+            historyError = "History unavailable: \(error)"
         }
         syncAllAntigravityMetadata(alert: false)
         syncAllDeepSeekSubagents()
@@ -312,10 +323,9 @@ final class AppModel {
             try server.start()
             self.server = server
         } catch {
-            serverError = "Cannot listen on \(paths.socket.path): \(error)"
+            listenError = "Cannot listen on \(paths.socket.path): \(error)"
         }
-        let spooled = Wire.drainSpool(paths: paths) { ingest($0.envelope, alert: false) }
-        telemetry.count(.spoolReplay, by: spooled)
+        replaySpool(alert: false)
         reconcileCursorMigrations()
 
         notifier.onAction = { [weak self] key, requestId, action in
@@ -729,6 +739,7 @@ final class AppModel {
         saveAllNow()
         store?.setMeta(Self.heartbeatKey, Date().timeIntervalSince1970)
         server?.stop()
+        server = nil
         for (_, r) in pendingReplies { r.send(Wire.encode(WireReply(decision: nil))) }
     }
 
@@ -910,15 +921,35 @@ final class AppModel {
     /// and its snapshot can be close to a megabyte, so changes are written together, a moment later,
     /// and encoded off the main thread.
     @ObservationIgnored private var unsaved: Set<String> = []
-    /// Sessions handed to the encoder and not yet written, with how many batches hold each.
-    @ObservationIgnored private var encoding: [String: Int] = [:]
+    @ObservationIgnored private var encoding: (id: UUID, keys: Set<String>)?
+    @ObservationIgnored private var replay: Store.Replay?
+    @ObservationIgnored private var replayRows: [ActivityRow] = []
+    @ObservationIgnored private var replaying = false
     @ObservationIgnored private var saveScheduled = false
     @ObservationIgnored private let encoder = DispatchQueue(label: "yaak.save", qos: .utility)
     static let saveDelay: TimeInterval = 2
 
+    private func replaySpool(alert: Bool) {
+        guard let store, encoding == nil, replay == nil else { return }
+        replaying = true
+        defer { replaying = false }
+        do {
+            replay = try store.replaySpool(paths: paths) { ingest($0.envelope, alert: alert) }
+            if replay != nil { scheduleSave() }
+        } catch {
+            historyError = "Cannot replay history: \(error)"
+        }
+    }
+
     private func markUnsaved(_ key: String) {
         unsaved.insert(key)
-        guard !saveScheduled else { return }
+        scheduleSave()
+    }
+
+    private var hasChanges: Bool { !unsaved.isEmpty || replay != nil || !replayRows.isEmpty }
+
+    private func scheduleSave() {
+        guard !saveScheduled, store != nil, encoding == nil else { return }
         saveScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.saveDelay) { [weak self] in
             MainActor.assumeIsolated { self?.flushSaves() }
@@ -927,33 +958,58 @@ final class AppModel {
 
     private func flushSaves() {
         saveScheduled = false
+        guard encoding == nil, hasChanges else { return }
         let batch = unsaved.compactMap { sessions[$0] }
+        let rowCount = replayRows.count
+        let id = UUID()
+        encoding = (id, unsaved)
         unsaved = []
-        guard !batch.isEmpty else { return }
-        for s in batch { encoding[s.id, default: 0] += 1 }
-        // One serial queue and FIFO main-queue hops: batches are written in the order they were taken.
         encoder.async { [weak self] in
-            let encoded = batch.compactMap { s in Store.encode(s).map { (s, $0) } }
+            let encoded = Result { try batch.map { ($0, try Store.encode($0)) } }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    // Deleted meanwhile: the delete stands. Changed meanwhile: the newer state is
-                    // unsaved again and goes out with the next batch.
-                    self.store?.save(encoded.filter { self.sessions[$0.0.id] != nil })
-                    for s in batch {
-                        let n = (self.encoding[s.id] ?? 1) - 1
-                        self.encoding[s.id] = n > 0 ? n : nil
+                    guard let self, let saving = self.encoding, saving.id == id else { return }
+                    self.encoding = nil
+                    do {
+                        try self.commit(encoded.get().filter { self.sessions[$0.0.id] != nil }, rowCount: rowCount)
+                    } catch {
+                        self.unsaved.formUnion(saving.keys.filter { self.sessions[$0] != nil })
+                        self.historyError = "Cannot save history: \(error)"
                     }
+                    if self.hasChanges { self.scheduleSave() }
                 }
             }
         }
     }
 
-    /// Writes every pending change now, on this thread (at quit).
+    private func commit(_ batch: [(SessionState, Data)], rowCount: Int) throws {
+        guard let store else { return }
+        let rows = Array(replayRows.prefix(rowCount))
+        let meta = rows.isEmpty ? [:] : [Self.heartbeatKey: Date().timeIntervalSince1970]
+        try store.save(batch, replay: replay, activity: rows, meta: meta)
+        historyError = nil
+        if !rows.isEmpty {
+            reportQueue?.recorded(rows)
+            activityVersion += 1
+            replayRows.removeFirst(rowCount)
+        }
+        if let replay {
+            telemetry.count(.spoolReplay, by: replay.count)
+            self.replay = nil
+        }
+    }
+
+    /// A synchronous save supersedes any snapshot still being encoded.
     private func saveAllNow() {
-        let keys = unsaved.union(encoding.keys)
-        unsaved = []
-        store?.save(keys.compactMap { k in sessions[k].flatMap { s in Store.encode(s).map { (s, $0) } } })
+        unsaved.formUnion(encoding?.keys ?? [])
+        encoding = nil
+        do {
+            let batch = unsaved.compactMap { sessions[$0] }
+            try commit(batch.map { ($0, try Store.encode($0)) }, rowCount: replayRows.count)
+            unsaved = []
+        } catch {
+            historyError = "Cannot save history: \(error)"
+        }
     }
 
     /// `requestId` is the request the user saw (panel or notification); it must match the one
@@ -1032,7 +1088,7 @@ final class AppModel {
     private func scan(extraCursorKeys: [String] = [], extraDeepSeekKeys: [String] = []) {
         // A hook that missed its send deadline while the app was busy spooled its event; it is
         // still news a few seconds on, so it alerts like a live one.
-        telemetry.count(.spoolReplay, by: Wire.drainSpool(paths: paths) { ingest($0.envelope, alert: true) })
+        replaySpool(alert: true)
         for ev in scanner.scan() {
             // Alert on unhooked sessions we already know (hooks alert for the rest); the first
             // sighting is just discovery.
@@ -1240,6 +1296,14 @@ final class AppModel {
 
     private func record(_ rows: [ActivityRow]) {
         guard let store else { return }
+        for r in rows where r.kind == .lane { recordedLanes[r.session] = Lane(rawValue: r.text) }
+        // A scan may complete a replayed turn before its snapshot commits.
+        if (replaying || replay != nil || !replayRows.isEmpty),
+           rows.contains(where: { $0.kind != .away && $0.kind != .focus }) {
+            replayRows.append(contentsOf: rows)
+            scheduleSave()
+            return
+        }
         var rows = rows
         rows.removeAll { r in
             guard r.kind == .tokens else { return false }
@@ -1247,7 +1311,6 @@ final class AppModel {
             return true
         }
         guard !rows.isEmpty else { return }
-        for r in rows where r.kind == .lane { recordedLanes[r.session] = Lane(rawValue: r.text) }
         // The heartbeat covers the rows just written, so lanes left open at a quit close after them.
         store.record(rows, meta: [Self.heartbeatKey: Date().timeIntervalSince1970])
         reportQueue?.recorded(rows)
@@ -2059,9 +2122,15 @@ final class AppModel {
     }
 
     func remove(_ key: String) {
+        // A later replay must not bring back a deleted session.
+        if replay != nil {
+            saveAllNow()
+            guard replay == nil else { scheduleSave(); return }
+        }
+        do { try store?.delete(id: key) }
+        catch { historyError = "Cannot delete history: \(error)"; return }
         settings.pinned.removeAll { $0 == key }
         sessions[key] = nil
         unsaved.remove(key)
-        store?.delete(id: key)
     }
 }

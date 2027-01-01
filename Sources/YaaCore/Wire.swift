@@ -90,21 +90,23 @@ public enum Wire {
         try encode(req).write(to: paths.spool.appendingPathComponent(name), options: .atomic)
     }
 
-    /// Hands spooled requests to `handle`, oldest first, deleting each once handled; a file that
-    /// cannot be read stays for the next replay, one that does not decode is dropped. Returns
-    /// how many were handled.
-    @discardableResult
-    public static func drainSpool(paths: Paths, _ handle: (WireRequest) -> Void) -> Int {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: paths.spool.path) else { return 0 }
-        var count = 0
-        for name in names.filter({ $0.hasSuffix(".json") }).sorted() {
-            let url = paths.spool.appendingPathComponent(name)
+    static func spoolFiles(paths: Paths) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(atPath: paths.spool.path)
+            .filter { $0.hasSuffix(".json") }.sorted().map { paths.spool.appendingPathComponent($0) }
+    }
+
+    static func readSpool(_ files: [URL], _ handle: (WireRequest) -> Void) -> [URL] {
+        var handled: [URL] = []
+        for url in files {
             guard let data = try? Data(contentsOf: url) else { continue }
-            if let req = decode(WireRequest.self, data) { handle(req); count += 1 }
-            try? fm.removeItem(at: url)
+            guard let req = decode(WireRequest.self, data) else {
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
+            handle(req)
+            handled.append(url)
         }
-        return count
+        return handled
     }
 }
 
