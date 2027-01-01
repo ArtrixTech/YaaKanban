@@ -1,8 +1,16 @@
 # Devlog
 
+## docs(telemetry): explain the first-run statistics choice
+
+`PENDING` | 2027-01-01
+
+- **Changes**: Describe the initial ledger, the preselected setup switch, Done, skipping setup and the separate prompt.
+- **Reason**: The README and telemetry guide described the empty ledger as the default users would see in setup.
+- **Result**: Checked the setup and prompt paths, fresh CLI state, a saved refusal and DO_NOT_TRACK. No settings or reporting behavior changed.
+
 ## chore(release): bump to 0.2.10
 
-`PENDING` | 2026-12-08
+`c98f895` | 2026-12-08
 
 - **Changes**: Cut `## [0.2.10] - 2026-12-08` in `CHANGELOG.md`, bumped `Resources/Info.plist` to `0.2.10` (build `14`), and backfilled commit hash `f88272b` on the previous devlog entry.
 - **Reason**: Release v0.2.10 shipping DeepSeek dsh native Cordis plugin, browser-connected web jump, and projcache/plugin subagent folding, Cursor real titles/migration/hook fixes, Antigravity offscreen Hub AX picker jump, and 2d/3d reviewed-session retention options.

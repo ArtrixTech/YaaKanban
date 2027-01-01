@@ -16,8 +16,9 @@ needs your input.
   set.
 - Full local history in SQLite.
 
-Everything stays on your machine. The only exception is opt-in, anonymous daily usage
-statistics, off by default; [docs/telemetry.md](docs/telemetry.md) lists every field.
+Session history stays on your Mac. On first setup, “Send anonymous usage statistics”
+is preselected when available unless you already declined. To keep reports off, clear
+the switch before clicking Done. See [Telemetry](docs/telemetry.md) for the fields and controls.
 
 Found a bug or have an idea? Menu → Feedback… (反馈…) opens a prefilled GitHub issue; `yaak doctor` prints
 the same diagnostics.
@@ -34,7 +35,8 @@ On first launch a setup guide walks you through it:
    running don't load the hooks; restart them). Some agents also ask you to approve the hooks; the
    guide shows the steps.
 2. **Alerts and preferences** — notifications, launch at login, Accessibility (for jumping to the
-   exact window or Wave tab), the `yaak` command and statistics, all on unless you turn them off.
+   exact window or Wave tab), the `yaak` command and usage statistics. Review the switches
+   before clicking **Done**. Skipping setup leaves the statistics setting unchanged.
 
 Reopen it any time from the menu (**Connect agents…** while nothing is connected) or Settings →
 General → Setup guide. Settings → Agent integrations manages the integrations afterwards.

@@ -1,7 +1,15 @@
 # Telemetry
 
-Off by default. When you turn it on (the one-time prompt, Settings › Privacy and feedback, or
-`yaak telemetry on`), the app sends **one report per local day it ran**, after that day ends. A
+Statistics start off. When reporting is available and you have not made a choice, the
+first setup guide preselects “Send anonymous usage statistics”. Clicking Done saves
+that switch. Turn it off before clicking Done to decline. Skipping or closing the guide
+leaves the setting unchanged. The guide respects an earlier refusal.
+
+On a launch without the guide, the app can ask separately if you have not answered.
+You can change your choice in Settings › Privacy and feedback or with `yaak telemetry on`
+and `yaak telemetry off`.
+
+When enabled, the app sends **one report per local day it ran**, after that day ends. A
 send waits up to an hour for a network (the first tick of a day is often right after waking);
 one that still fails is dropped, not retried; at most the last 7 unsent days are kept. `DO_NOT_TRACK=1`
 in the app's environment keeps it off, and `yaak telemetry on` refuses under it. Only the app sends; `yaak` and agent hooks never use the network.
