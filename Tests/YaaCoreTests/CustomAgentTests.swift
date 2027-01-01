@@ -270,7 +270,7 @@ import Testing
             #expect(p.terminationStatus == 0)
 
             var replayed: [WireRequest] = []
-            Wire.drainSpool(paths: paths) { replayed.append($0) }
+            _ = try Wire.readSpool(Wire.spoolFiles(paths: paths)) { replayed.append($0) }
             #expect(replayed.count == 1)
             #expect(replayed[0].envelope.agent == .custom)
             #expect(replayed[0].envelope.customAgentId == "unregistered-bot")

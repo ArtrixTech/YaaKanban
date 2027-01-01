@@ -1,8 +1,16 @@
 # Devlog
 
+## fix(history): acknowledge offline hooks after SQLite commit
+
+`PENDING` | 2027-01-01
+
+- **Changes**: Save replay receipts, session snapshots and derived activity together. Retry failed writes, track listener health separately and trim expired tool details during the initial history load.
+- **Reason**: A quit during the save delay or a busy database could leave a turn count with no session and no queued hooks.
+- **Result**: Replayed a queued prompt and stop through process loss, a write lock, a failed activity insert and a leftover file after commit. Each recovered one session and one finished turn. The history scan covers the retention threshold and reopens the trimmed record.
+
 ## chore(release): bump to 0.2.10
 
-`PENDING` | 2026-12-08
+`c98f895` | 2026-12-08
 
 - **Changes**: Cut `## [0.2.10] - 2026-12-08` in `CHANGELOG.md`, bumped `Resources/Info.plist` to `0.2.10` (build `14`), and backfilled commit hash `f88272b` on the previous devlog entry.
 - **Reason**: Release v0.2.10 shipping DeepSeek dsh native Cordis plugin, browser-connected web jump, and projcache/plugin subagent folding, Cursor real titles/migration/hook fixes, Antigravity offscreen Hub AX picker jump, and 2d/3d reviewed-session retention options.

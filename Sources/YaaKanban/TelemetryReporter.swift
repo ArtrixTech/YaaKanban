@@ -220,6 +220,6 @@ extension AppModel {
 
     func diagnostics() -> Diagnostics {
         Diagnostics.gather(paths: paths, home: Paths.home(), yaak: SettingsView.yaak, env: .current(),
-                           appListening: serverError == nil, telemetry: telemetry.isOn)
+                           appListening: isListening, telemetry: telemetry.isOn)
     }
 }

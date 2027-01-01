@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -9,7 +10,11 @@ public final class Store {
 
     public init(path: URL) throws {
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard sqlite3_open(path.path, &db) == SQLITE_OK else { throw StoreError.open }
+        guard sqlite3_open(path.path, &db) == SQLITE_OK else {
+            sqlite3_close(db)
+            db = nil
+            throw StoreError.open
+        }
         try exec("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS sessions (
@@ -44,6 +49,7 @@ public final class Store {
     public init(readingFrom path: URL) throws {
         guard sqlite3_open_v2(path.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
             sqlite3_close(db)
+            db = nil
             throw StoreError.open
         }
     }
@@ -69,58 +75,138 @@ public final class Store {
         return out
     }
 
-    public func save(_ s: SessionState) {
-        guard let data = Self.encode(s) else { return }
-        save(s, json: data)
+    public func save(_ s: SessionState) throws {
+        try save(s, json: Self.encode(s))
     }
 
-    /// The JSON `save` writes; safe off the main thread, so a caller can encode in the background.
-    public static func encode(_ s: SessionState) -> Data? {
-        try? JSONEncoder().encode(persistable(s))
+    public static func encode(_ s: SessionState) throws -> Data {
+        try JSONEncoder().encode(persistable(s))
     }
 
-    /// Writes several sessions already encoded by `encode`, in one transaction.
-    public func save(_ batch: [(SessionState, Data)]) {
-        guard !batch.isEmpty else { return }
-        try? exec("BEGIN")
-        for (s, data) in batch { save(s, json: data) }
-        try? exec("COMMIT")
+    private func transaction(_ write: () throws -> Void) throws {
+        try exec("BEGIN IMMEDIATE")
+        do {
+            try write()
+            try exec("COMMIT")
+        } catch {
+            try? exec("ROLLBACK")
+            throw error
+        }
     }
 
-    private func save(_ s: SessionState, json data: Data) {
+    private func check(_ result: Int32, expecting expected: Int32 = SQLITE_OK) throws {
+        guard result == expected else { throw StoreError.sql(String(cString: sqlite3_errmsg(db))) }
+    }
+
+    private func write(_ sql: String, bind: (OpaquePointer?) throws -> Void) throws {
         var stmt: OpaquePointer?
-        let sql = "INSERT OR REPLACE INTO sessions (id, agent, status, last_event_at, slim, json) VALUES (?,?,?,?,0,?)"
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        try check(sqlite3_prepare_v2(db, sql, -1, &stmt, nil))
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, s.id, -1, Self.transient)
-        sqlite3_bind_text(stmt, 2, s.agent.rawValue, -1, Self.transient)
-        sqlite3_bind_text(stmt, 3, s.status.rawValue, -1, Self.transient)
-        sqlite3_bind_double(stmt, 4, s.lastEventAt.timeIntervalSince1970)
-        _ = data.withUnsafeBytes { sqlite3_bind_blob(stmt, 5, $0.baseAddress, Int32(data.count), Self.transient) }
-        sqlite3_step(stmt)
+        try bind(stmt)
+        try check(sqlite3_step(stmt), expecting: SQLITE_DONE)
     }
 
-    public func loadAll() -> [SessionState] {
+    private func save(_ s: SessionState, json data: Data) throws {
+        let sql = "INSERT OR REPLACE INTO sessions (id, agent, status, last_event_at, slim, json) VALUES (?,?,?,?,0,?)"
+        try write(sql) { stmt in
+            try check(sqlite3_bind_text(stmt, 1, s.id, -1, Self.transient))
+            try check(sqlite3_bind_text(stmt, 2, s.agent.rawValue, -1, Self.transient))
+            try check(sqlite3_bind_text(stmt, 3, s.status.rawValue, -1, Self.transient))
+            try check(sqlite3_bind_double(stmt, 4, s.lastEventAt.timeIntervalSince1970))
+            try check(data.withUnsafeBytes { sqlite3_bind_blob64(stmt, 5, $0.baseAddress, UInt64(data.count), Self.transient) })
+        }
+    }
+
+    /// The directory lock serializes readers through commit. Hook writers never take it.
+    public final class Replay {
+        fileprivate var files: [URL] = []
+        public var count: Int { files.count }
+        private var directory: Int32
+
+        fileprivate init?(paths: Paths) throws {
+            directory = open(paths.spool.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            if directory < 0 {
+                if errno == ENOENT { return nil }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if flock(directory, LOCK_EX | LOCK_NB) != 0 {
+                let code = errno
+                release()
+                if code == EWOULDBLOCK { return nil }
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+        }
+
+        fileprivate func release() {
+            if directory >= 0 { close(directory); directory = -1 }
+        }
+
+        deinit { release() }
+    }
+
+    /// The receipt survives a crash between SQLite commit and unlink. Only delete
+    /// files found in this spool, never a path constructed from the database.
+    public func replaySpool(paths: Paths, _ handle: (WireRequest) -> Void) throws -> Replay? {
+        guard let replay = try Replay(paths: paths) else { return nil }
+        let files = try Wire.spoolFiles(paths: paths)
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT json FROM sessions ORDER BY last_event_at DESC", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        try check(sqlite3_prepare_v2(db, "SELECT key FROM meta WHERE key GLOB 'spool:*'", -1, &stmt, nil))
+        defer { sqlite3_finalize(stmt) }
+        var committed = Set<String>()
+        var result = sqlite3_step(stmt)
+        while result == SQLITE_ROW {
+            committed.insert(String(cString: sqlite3_column_text(stmt, 0)))
+            result = sqlite3_step(stmt)
+        }
+        try check(result, expecting: SQLITE_DONE)
+        var obsolete = committed
+        let pending = files.filter { file in
+            let key = "spool:" + file.lastPathComponent
+            guard committed.contains(key) else { return true }
+            do { try FileManager.default.removeItem(at: file) }
+            catch { obsolete.remove(key) }
+            return false
+        }
+        if !obsolete.isEmpty {
+            try? transaction { for key in obsolete { deleteMeta(key) } }
+        }
+        replay.files = Wire.readSpool(pending, handle)
+        return replay.files.isEmpty ? nil : replay
+    }
+
+    public func save(_ batch: [(SessionState, Data)], replay: Replay? = nil, activity: [ActivityRow] = [],
+                     meta: [String: Double] = [:]) throws {
+        guard !batch.isEmpty || replay != nil || !activity.isEmpty || !meta.isEmpty else { return }
+        try transaction {
+            for (s, data) in batch { try save(s, json: data) }
+            try insert(activity, meta: meta)
+            for file in replay?.files ?? [] { try writeMeta("spool:" + file.lastPathComponent, 1) }
+        }
+        for file in replay?.files ?? [] { try? FileManager.default.removeItem(at: file) }
+        replay?.release()
+    }
+
+    public func loadAll() throws -> [SessionState] {
+        var stmt: OpaquePointer?
+        try check(sqlite3_prepare_v2(db, "SELECT json FROM sessions ORDER BY last_event_at DESC", -1, &stmt, nil))
         defer { sqlite3_finalize(stmt) }
         var out: [SessionState] = []
         let dec = JSONDecoder()
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let result = sqlite3_step(stmt)
+            if result == SQLITE_DONE { return out }
+            try check(result, expecting: SQLITE_ROW)
             guard let p = sqlite3_column_blob(stmt, 0) else { continue }
             let data = Data(bytes: p, count: Int(sqlite3_column_bytes(stmt, 0)))
             if let s = try? dec.decode(SessionState.self, from: data) { out.append(s) }
         }
-        return out
     }
 
-    public func delete(id: String) {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "DELETE FROM sessions WHERE id = ?", -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, id, -1, Self.transient)
-        sqlite3_step(stmt)
-        // Its activity stays: past days keep their numbers.
+    /// Activity stays so past days keep their numbers.
+    public func delete(id: String) throws {
+        try write("DELETE FROM sessions WHERE id = ?") { st in
+            try check(sqlite3_bind_text(st, 1, id, -1, Self.transient))
+        }
     }
 
     // MARK: Activity
@@ -140,21 +226,22 @@ public final class Store {
         while sqlite3_step(stmt) == SQLITE_ROW { row(stmt) }
     }
 
-    /// Writes `rows`, and the `meta` values with them, in one transaction.
     public func record(_ rows: [ActivityRow], meta: [String: Double] = [:]) {
         guard !rows.isEmpty || !meta.isEmpty else { return }
-        try? exec("BEGIN")
-        for (k, v) in meta { setMeta(k, v) }
+        try? transaction { try insert(rows, meta: meta) }
+    }
+
+    private func insert(_ rows: [ActivityRow], meta: [String: Double]) throws {
+        for (key, value) in meta { try writeMeta(key, value) }
         for r in rows {
-            run("INSERT INTO activity (at, session, kind, value, text) VALUES (?,?,?,?,?)") { st in
-                sqlite3_bind_double(st, 1, r.at.timeIntervalSince1970)
-                sqlite3_bind_text(st, 2, r.session, -1, Self.transient)
-                sqlite3_bind_text(st, 3, r.kind.rawValue, -1, Self.transient)
-                sqlite3_bind_double(st, 4, r.value)
-                sqlite3_bind_text(st, 5, r.text, -1, Self.transient)
+            try write("INSERT INTO activity (at, session, kind, value, text) VALUES (?,?,?,?,?)") { st in
+                try check(sqlite3_bind_double(st, 1, r.at.timeIntervalSince1970))
+                try check(sqlite3_bind_text(st, 2, r.session, -1, Self.transient))
+                try check(sqlite3_bind_text(st, 3, r.kind.rawValue, -1, Self.transient))
+                try check(sqlite3_bind_double(st, 4, r.value))
+                try check(sqlite3_bind_text(st, 5, r.text, -1, Self.transient))
             }
         }
-        try? exec("COMMIT")
     }
 
     /// Rows from `start` until `end`, and away rows that began earlier but reach into the range,
@@ -273,18 +360,24 @@ public final class Store {
     }
 
     public func setMeta(_ key: String, _ value: Double) {
-        run("INSERT OR REPLACE INTO meta (key, value) VALUES (?,?)") { st in
-            sqlite3_bind_text(st, 1, key, -1, Self.transient)
-            sqlite3_bind_double(st, 2, value)
+        try? writeMeta(key, value)
+    }
+
+    private func writeMeta(_ key: String, _ value: Double) throws {
+        try write("INSERT OR REPLACE INTO meta (key, value) VALUES (?,?)") { st in
+            try check(sqlite3_bind_text(st, 1, key, -1, Self.transient))
+            try check(sqlite3_bind_double(st, 2, value))
         }
     }
 
-    /// Strips tool input/output from sessions idle longer than `detailRetention`; keeps metadata.
-    public func purgeDetails(now: Date = Date()) {
-        let cutoff = now.addingTimeInterval(-Self.detailRetention).timeIntervalSince1970
-        for var s in loadAll() where s.lastEventAt.timeIntervalSince1970 < cutoff && s.tools.contains(where: { !$0.input.isEmpty || $0.output != nil }) {
-            for i in s.tools.indices { s.tools[i].input = ""; s.tools[i].output = nil }
-            save(s)
+    /// Apply retention to the snapshot being loaded, retaining tool metadata.
+    public static func purgeDetails(_ session: inout SessionState, now: Date) -> Bool {
+        guard now.timeIntervalSince(session.lastEventAt) > detailRetention,
+              session.tools.contains(where: { !$0.input.isEmpty || $0.output != nil }) else { return false }
+        for i in session.tools.indices {
+            session.tools[i].input = ""
+            session.tools[i].output = nil
         }
+        return true
     }
 }

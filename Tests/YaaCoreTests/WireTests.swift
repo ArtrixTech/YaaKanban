@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import YaaCore
 
@@ -90,9 +91,64 @@ private func tempPaths() -> Paths {
             try Wire.spool(WireRequest(kind: .event, envelope: env), paths: paths)
         }
         var drained: [String] = []
-        #expect(Wire.drainSpool(paths: paths) { drained.append($0.envelope.event) } == 3)
+        let store = try Store(path: paths.database)
+        let files = try store.replaySpool(paths: paths) { drained.append($0.envelope.event) }
+        #expect(files?.count == 3)
+        try store.save([], replay: files)
         #expect(drained == ["e0", "e1", "e2"])
-        #expect(Wire.drainSpool(paths: paths) { _ in } == 0)
+        #expect(try store.replaySpool(paths: paths) { _ in } == nil)
+    }
+
+    @Test func interruptedReplayCommitsHistoryAndActivityOnce() throws {
+        let paths = tempPaths()
+        defer { try? FileManager.default.removeItem(at: paths.base) }
+        for (offset, event) in ["UserPromptSubmit", "Stop"].enumerated() {
+            let envelope = HookEnvelope(agent: .claudeCode, event: event,
+                                        receivedAt: Date(timeIntervalSince1970: 1000 + Double(offset)),
+                                        payload: .object(["session_id": .string("one"), "prompt": .string("hello")]))
+            try Wire.spool(WireRequest(kind: .event, envelope: envelope), paths: paths)
+        }
+        let store = try Store(path: paths.database)
+        let files = try Wire.spoolFiles(paths: paths)
+        let leftover = try #require(files.first)
+        let bytes = try Data(contentsOf: leftover)
+        var session: SessionState?
+        var rows: [ActivityRow] = []
+        let replay = try #require(store.replaySpool(paths: paths) { req in
+            for event in Normalizer.normalize(req.envelope) {
+                let next = SessionReducer.apply(event, to: session)
+                rows += Activity.rows(old: session, new: next, now: event.at)
+                session = next
+            }
+        })
+        let finished = try #require(session)
+        let batch = [(finished, try Store.encode(finished))]
+        let peer = try Store(path: paths.database)
+        #expect(try peer.replaySpool(paths: paths) { _ in Issue.record("replayed in flight") } == nil)
+
+        var locker: OpaquePointer?
+        try #require(sqlite3_open(paths.database.path, &locker) == SQLITE_OK)
+        defer { sqlite3_close(locker) }
+        try #require(sqlite3_exec(locker, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
+        #expect(throws: Store.StoreError.self) { try store.save(batch, replay: replay, activity: rows) }
+        #expect(try Wire.spoolFiles(paths: paths) == files)
+        try #require(sqlite3_exec(locker, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
+        let fail = "CREATE TRIGGER stop_activity BEFORE INSERT ON activity BEGIN SELECT RAISE(ABORT,'busy'); END"
+        try #require(sqlite3_exec(locker, fail, nil, nil, nil) == SQLITE_OK)
+        #expect(throws: Store.StoreError.self) { try store.save(batch, replay: replay, activity: rows) }
+        #expect(try peer.loadAll().isEmpty)
+        #expect(try Wire.spoolFiles(paths: paths) == files)
+        try #require(sqlite3_exec(locker, "DROP TRIGGER stop_activity", nil, nil, nil) == SQLITE_OK)
+        try store.save(batch, replay: replay, activity: rows)
+        #expect(try Wire.spoolFiles(paths: paths).isEmpty)
+
+        // Simulate a crash after commit but before unlinking the first hook.
+        try bytes.write(to: leftover)
+        let reopened = try Store(path: paths.database)
+        #expect(try reopened.replaySpool(paths: paths) { _ in Issue.record("repeated after commit") } == nil)
+        #expect(try Wire.spoolFiles(paths: paths).isEmpty)
+        #expect(try reopened.loadAll().first?.turns.map(\.prompt) == ["hello"])
+        #expect(reopened.activity(from: .distantPast, to: .distantFuture).filter { $0.kind == .turn }.count == 1)
     }
 
     @Test func storeSaveLoadPurge() throws {
@@ -100,10 +156,15 @@ private func tempPaths() -> Paths {
         let store = try Store(path: paths.database)
         var s = SessionState(agent: .codex, sessionId: "x", at: Date(timeIntervalSince1970: 0))
         s.tools = [ToolCall(id: "1", name: "Bash", summary: "ls", input: "{}", output: "out", isError: false, startedAt: s.startedAt)]
-        store.save(s)
-        #expect(store.loadAll() == [s])
-        store.purgeDetails(now: Date())
-        let purged = store.loadAll()[0]
+        try store.save(s)
+        #expect(try store.loadAll() == [s])
+        var snapshot = try #require(store.loadAll().first)
+        let cutoff = s.lastEventAt.addingTimeInterval(Store.detailRetention)
+        #expect(!Store.purgeDetails(&snapshot, now: cutoff))
+        #expect(snapshot.tools.first?.output == "out")
+        if Store.purgeDetails(&snapshot, now: cutoff.addingTimeInterval(1)) { try store.save(snapshot) }
+        let purged = try #require(Store(path: paths.database).loadAll().first)
+        #expect(purged.tools[0].input.isEmpty)
         #expect(purged.tools[0].summary == "ls")
         #expect(purged.tools[0].output == nil)
     }
@@ -112,11 +173,11 @@ private func tempPaths() -> Paths {
         let store = try Store(path: tempPaths().database)
         let a = SessionState(agent: .codex, sessionId: "a", at: Date(timeIntervalSince1970: 0))
         var b = SessionState(agent: .claudeCode, sessionId: "b", at: Date(timeIntervalSince1970: 10))
-        store.save([(a, try #require(Store.encode(a))), (b, try #require(Store.encode(b)))])
+        try store.save([(a, Store.encode(a)), (b, Store.encode(b))])
         b.customName = "renamed"
-        store.save([(b, try #require(Store.encode(b)))])
-        #expect(store.loadAll() == [b, a])
-        store.save([])
-        #expect(store.loadAll().count == 2)
+        try store.save([(b, Store.encode(b))])
+        #expect(try store.loadAll() == [b, a])
+        try store.save([])
+        #expect(try store.loadAll().count == 2)
     }
 }
