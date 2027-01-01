@@ -1370,7 +1370,7 @@ final class AppModel {
         }
         if computing.insert(key).inserted {
             let version = activityVersion
-            queue.compute(request) { r in
+            queue.compute(request) { [weak self] r in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.computing.remove(key)

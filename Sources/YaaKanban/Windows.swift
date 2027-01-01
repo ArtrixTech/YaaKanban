@@ -812,12 +812,10 @@ extension NSAlert {
     /// callbacks until it closes: a rail that folds under it draws narrow in a window left wide.
     /// Not a GCD block: one stalls every main-actor Task until the alert is closed.
     @MainActor func runLater(_ then: @escaping @MainActor (NSApplication.ModalResponse) -> Void = { _ in }) {
-        nonisolated(unsafe) let alert = self
-        nonisolated(unsafe) let then = then
         RunLoop.main.perform(inModes: [.common]) {
             MainActor.assumeIsolated {
                 NSApp.activate(ignoringOtherApps: true)
-                then(alert.runModal())
+                then(self.runModal())
             }
         }
     }

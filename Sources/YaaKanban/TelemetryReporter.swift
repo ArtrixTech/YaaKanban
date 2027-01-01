@@ -114,8 +114,7 @@ final class TelemetryReporter {
 
     /// Called on the app's tick: follows CLI changes, marks today, and sends finished days once.
     func tick(now: Date = Date()) {
-        var l = TelemetryLedger.load(url)
-        apply(l)
+        apply(TelemetryLedger.load(url))
         let day = Telemetry.dayKey(now)
         flushLaunch(day: day)
         guard isOn, noted != day else { return }

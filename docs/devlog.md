@@ -1,8 +1,16 @@
 # Devlog
 
+## fix(app): clarify actor isolation and callback captures
+
+`PENDING` | 2027-01-01
+
+- **Changes**: Expose the immutable Wave identifier outside the main actor, retrieve the bundle-guarded notification center inside the withdrawal callback, and capture the report owner weakly from the queue onward. Run modal alerts on the same main run loop without unsafe aliases and apply the telemetry snapshot directly.
+- **Reason**: Swift 6.4.2 flagged actor and capture mismatches, an unnecessary unsafe annotation and a mutable local in the app target.
+- **Result**: Clean `make test` (333 tests) and `make l10n` (525 keys across nine translations) passed with no compiler warnings in the existing Swift 5 language mode.
+
 ## chore(release): bump to 0.2.10
 
-`PENDING` | 2026-12-08
+`c98f895` | 2026-12-08
 
 - **Changes**: Cut `## [0.2.10] - 2026-12-08` in `CHANGELOG.md`, bumped `Resources/Info.plist` to `0.2.10` (build `14`), and backfilled commit hash `f88272b` on the previous devlog entry.
 - **Reason**: Release v0.2.10 shipping DeepSeek dsh native Cordis plugin, browser-connected web jump, and projcache/plugin subagent folding, Cursor real titles/migration/hook fixes, Antigravity offscreen Hub AX picker jump, and 2d/3d reviewed-session retention options.
